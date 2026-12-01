@@ -5,6 +5,14 @@
 - ComfyUI delivers a linked empty list to an `INPUT_IS_LIST` node as `[]`. The proxy kept the empty value but only recorded counts above one. The cloud therefore treated the serialized empty list as a single constant and passed `[[]]` to the consumer.
 - The proxy now records zero as well as multi-item counts. The cloud uses a scheduler list marker for zero and preserves singleton unwrapping. The differential test `test_empty_boundary_list` checks the plain and rewritten workflows against the same nonempty downstream output.
 
+## 2026-12-01: CI must not depend on the developer's ComfyUI checkout
+
+- The test harness and `cloud_comfy_bootstrap._LOCAL_COMFYUI_ROOT` both fall back to `~/git/ComfyUI`. A local run with `COMFYUI_ROOT` set to another checkout still imported `comfy_api` from `~/git/ComfyUI`. A faithful CI rehearsal therefore needs `HOME` pointed at an empty directory as well as `COMFYUI_ROOT`. Run that way against a clean ComfyUI `v0.46.0` clone, the suite passed unchanged.
+- On Linux, an unconstrained `torch` resolves to the multi-gigabyte CUDA build. The CI job installs with `uv pip install --torch-backend cpu -r pyproject.toml --extra remote --group test`, which resolves `torch==…+cpu`. `uv.lock` and `.python-version` are excluded by the allowlist `.gitignore`, so CI pins Python 3.14 explicitly.
+- Importing `comfy.model_management` chooses a device at import time. ComfyUI enters CPU mode only through `args.cpu`, and it parses no CLI arguments under a test harness, so on a Linux runner with CPU-only torch it calls `torch.cuda.current_device()` and fails. macOS takes the MPS branch and never shows this. The harness sets `comfy.cli_args.args.cpu = True` when no accelerator is present (`COMFY_MODAL_TEST_FORCE_CPU=1` forces it for rehearsal).
+- That switch must run when the fixtures add ComfyUI to `sys.path`, not when `conftest.py` is imported. Pytest imports the repo-root `__init__.py` while setting up the package node, and that file only falls back to its import-safe stub when `comfy_api` is not importable yet.
+- The allowlist `.gitignore` defines the Comfy registry pack, so workflow files are force-added (`git add -f`), like `publish_action.yml`, rather than allowlisted into the published node.
+
 ## 2026-12-01: Derived mapped payloads must keep list counts for whole-list inputs
 
 - `comfy_list_input_counts` (from the `INPUT_IS_LIST` proxy) is what lets the cloud deliver a multi-item boundary input as a real ComfyUI list rather than one constant. Static, mapped-phase, lane-seed, and per-item payloads are built from the component payload. Phase payloads are built fresh and never carried the counts, and the item and static deep copies deliberately dropped them.

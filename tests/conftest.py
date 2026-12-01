@@ -29,7 +29,13 @@ def _comfyui_root() -> Path:
 
 
 def _ensure_import_paths() -> None:
-    """Add the repository and local ComfyUI checkout to sys.path when present."""
+    """Add the repository and local ComfyUI checkout to sys.path when present.
+
+    ComfyUI must not be importable while pytest collects the package: the
+    repo-root ``__init__.py`` only falls back to its import-safe stub when
+    ``comfy_api`` is missing. Fixtures therefore add the path lazily, and CPU
+    mode is selected here, before any ComfyUI device selection can run.
+    """
     if str(REPO_ROOT) not in sys.path:
         sys.path.insert(0, str(REPO_ROOT))
     comfyui_root = _comfyui_root()
@@ -37,14 +43,37 @@ def _ensure_import_paths() -> None:
         if str(comfyui_root) in sys.path:
             sys.path.remove(str(comfyui_root))
         sys.path.insert(0, str(comfyui_root))
-    if comfyui_root.exists() and "comfy.model_management" not in sys.modules:
-        from comfy.cli_args import args
-        import torch
+    _use_comfy_cpu_mode_without_accelerator()
 
-        if os.getenv("COMFY_MODAL_TEST_FORCE_CPU") == "1" or not (
-            torch.cuda.is_available() or torch.backends.mps.is_available()
-        ):
-            args.cpu = True
+
+def _accelerator_available() -> bool:
+    """Return whether torch can reach a CUDA or Apple MPS device."""
+    import torch
+
+    mps_backend = getattr(torch.backends, "mps", None)
+    return bool(
+        torch.cuda.is_available()
+        or (mps_backend is not None and mps_backend.is_available())
+    )
+
+
+def _use_comfy_cpu_mode_without_accelerator() -> None:
+    """Put ComfyUI in --cpu mode before model_management selects a device.
+
+    ComfyUI only enters CPU mode through ``args.cpu``. Without it, importing
+    ``comfy.model_management`` on a Linux host with CPU-only torch (such as a CI
+    runner) calls ``torch.cuda.current_device()`` and fails. Set
+    ``COMFY_MODAL_TEST_FORCE_CPU=1`` to rehearse that path on a machine with an
+    accelerator.
+    """
+    force_cpu = os.getenv("COMFY_MODAL_TEST_FORCE_CPU") == "1"
+    if not force_cpu and _accelerator_available():
+        return
+    try:
+        from comfy.cli_args import args
+    except ModuleNotFoundError:
+        return
+    args.cpu = True
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
