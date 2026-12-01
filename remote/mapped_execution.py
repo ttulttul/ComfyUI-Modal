@@ -11,8 +11,8 @@ import threading
 from typing import Any, Awaitable, Callable, Mapping
 
 from ..remote_protocol import (
-    COMFY_LIST_INPUT_COUNTS_KEY,
     SYNCHRONIZED_FILES_PAYLOAD_KEY,
+    carry_comfy_list_input_counts,
 )
 from ..serialization import (
     deserialize_node_inputs,
@@ -213,6 +213,7 @@ def _build_phase_subgraph_payload(
             if str(node_id)
         ],
     }
+    carry_comfy_list_input_counts(payload, phase_payload)
     if suppress_status_stream:
         phase_payload["suppress_status_stream"] = True
     if lane_id is not None:
@@ -389,7 +390,7 @@ def _build_mapped_item_payload(
             item_count=item_count,
         )
     item_payload = copy.deepcopy(payload)
-    item_payload.pop(COMFY_LIST_INPUT_COUNTS_KEY, None)
+    carry_comfy_list_input_counts(payload, item_payload)
     item_payload["payload_kind"] = "subgraph"
     item_payload[
         "component_id"
@@ -495,7 +496,7 @@ def _build_static_mapped_payload(payload: dict[str, Any]) -> dict[str, Any]:
             suppress_status_stream=True,
         )
     static_payload = copy.deepcopy(payload)
-    static_payload.pop(COMFY_LIST_INPUT_COUNTS_KEY, None)
+    carry_comfy_list_input_counts(payload, static_payload)
     static_payload["payload_kind"] = "subgraph"
     static_payload[
         "component_id"
@@ -1313,6 +1314,9 @@ async def _invoke_implicitly_mapped_subgraph_async(
         split_inputs,
     )
     hybrid_payload = copy.deepcopy(payload)
+    carry_comfy_list_input_counts(
+        payload, hybrid_payload, excluded_input_names=split_inputs
+    )
     hybrid_payload["static_execute_node_ids"] = static_execute_node_ids
     hybrid_payload["mapped_execute_node_ids"] = mapped_execute_node_ids
     hybrid_payload["boundary_outputs"] = _annotate_implicit_batched_boundary_outputs(

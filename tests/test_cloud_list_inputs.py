@@ -197,10 +197,102 @@ def test_proxy_records_only_multi_item_list_inputs(extension_package: object) ->
     assert proxy_payloads._attach_comfy_list_input_counts(payload, {"x": [1]}) is payload
 
 
-def test_mapped_item_and_static_payloads_drop_list_input_counts(
+def _boundary(name: str) -> dict[str, Any]:
+    """Return one boundary input spec feeding node 1."""
+    return {
+        "proxy_input_name": name,
+        "io_type": "STRING",
+        "targets": [{"node_id": "1", "input_name": "text"}],
+    }
+
+
+def test_derived_payloads_keep_counts_only_for_whole_lists_they_receive(
     extension_package: object,
 ) -> None:
-    """Per-item payloads carry single items, so the whole-list record must not follow."""
+    """Split (mapped) inputs lose their counts; broadcast lists keep them."""
+    remote_protocol = importlib.import_module(f"{PACKAGE_NAME}.remote_protocol")
+    source = {
+        "mapped_input": {"proxy_input_name": "mapped_0"},
+        "comfy_list_input_counts": {
+            "mapped_0": 4,
+            "split_0": 4,
+            "texts": 4,
+            "not_received": 3,
+        },
+    }
+    target: dict[str, Any] = {
+        "boundary_inputs": [_boundary("mapped_0"), _boundary("split_0"), _boundary("texts")],
+        "comfy_list_input_counts": {"stale": 9},
+    }
+
+    remote_protocol.carry_comfy_list_input_counts(
+        source, target, excluded_input_names={"split_0"}
+    )
+
+    assert target["comfy_list_input_counts"] == {"texts": 4}
+    remote_protocol.carry_comfy_list_input_counts({}, target)
+    assert "comfy_list_input_counts" not in target
+
+
+def test_static_phase_payload_keeps_broadcast_list_counts(
+    extension_package: object,
+) -> None:
+    """Regression: a static phase fed a 4-text list must deliver it as a ComfyUI list.
+
+    The hybrid static phase of an implicitly mapped component ran CLIPTextEncode on
+    a broadcast 4-item text list. Without the counts the list arrived as one
+    constant and failed with "'list' object has no attribute 'startswith'".
+    """
+    mapped_execution = importlib.import_module(
+        f"{PACKAGE_NAME}.remote.mapped_execution"
+    )
+    payload = {
+        "component_id": "530:12",
+        "comfy_list_input_counts": {"remote_input_3": 4},
+        "static_phase": {
+            "component_node_ids": ["1"],
+            "subgraph_prompt": {"1": {"class_type": "CLIPTextEncode", "inputs": {}}},
+            "boundary_inputs": [_boundary("remote_input_3")],
+            "boundary_outputs": [],
+            "execute_node_ids": ["1"],
+        },
+    }
+
+    phase_payload = mapped_execution._build_phase_subgraph_payload(
+        payload, "static_phase", "530:12::seed:0"
+    )
+
+    assert phase_payload["comfy_list_input_counts"] == {"remote_input_3": 4}
+
+
+def test_cloud_phase_payload_keeps_broadcast_list_counts(
+    modal_cloud_module: Any,
+) -> None:
+    """Cloud-side mapped phases apply the same rule as host-side phases."""
+    cloud_mapped_execution = importlib.import_module("cloud_mapped_execution")
+    payload = {
+        "mapped_input": {"proxy_input_name": "remote_input_0"},
+        "comfy_list_input_counts": {"remote_input_0": 2, "remote_input_3": 4},
+        "mapped_phase": {
+            "component_node_ids": ["1"],
+            "subgraph_prompt": {"1": {"class_type": "CLIPTextEncode", "inputs": {}}},
+            "boundary_inputs": [_boundary("remote_input_0"), _boundary("remote_input_3")],
+            "boundary_outputs": [],
+            "execute_node_ids": ["1"],
+        },
+    }
+
+    phase_payload = cloud_mapped_execution._build_phase_subgraph_payload(
+        payload, "mapped_phase", "530:12::item:0"
+    )
+
+    assert phase_payload["comfy_list_input_counts"] == {"remote_input_3": 4}
+
+
+def test_mapped_item_and_static_payloads_drop_counts_for_inputs_they_lack(
+    extension_package: object,
+) -> None:
+    """Item and static payloads keep no counts for inputs they do not receive."""
     mapped_execution = importlib.import_module(
         f"{PACKAGE_NAME}.remote.mapped_execution"
     )

@@ -1,5 +1,11 @@
 # Learnings
 
+## 2026-12-01: Derived mapped payloads must keep list counts for whole-list inputs
+
+- `comfy_list_input_counts` (from the `INPUT_IS_LIST` proxy) is what lets the cloud deliver a multi-item boundary input as a real ComfyUI list rather than one constant. Static, mapped-phase, lane-seed, and per-item payloads are built from the component payload. Phase payloads are built fresh and never carried the counts, and the item and static deep copies deliberately dropped them.
+- In a hybrid implicitly mapped component, an input that is not one of the split inputs reaches every phase whole. A 4-item text list reaching `CLIPTextEncode` in the static phase therefore arrived as one constant list and failed with `'list' object has no attribute 'startswith'`.
+- `carry_comfy_list_input_counts` now copies the counts into every derived payload, keeping only inputs that payload actually receives and excluding inputs split per item (implicit `split_inputs` and explicit Modal Map Inputs). Split inputs arrive one item at a time and must not be expanded again.
+
 ## 2026-12-01: A mapped item can return several results for one non-list output
 
 - Inside an implicitly mapped component, a node can receive ComfyUI lists (for example 16 prompts per mapped image), so ComfyUI runs it once per list entry. The cloud then collapses that output slot to a Python list of results even though the node's output is not declared `is_list`. The host joined per-item IMAGE values with `torch.cat` only when every value was a tensor, and otherwise kept the item values as a list. That produced `[[img, ...], [img, ...]]`, and a local `SaveImageTextDataSetToFolder` failed with `Expected torch.Tensor, got <class 'list'>`. The sibling STRING output was declared `is_list` and was flattened, so the two lists also stopped lining up.
