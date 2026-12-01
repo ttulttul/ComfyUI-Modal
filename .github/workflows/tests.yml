@@ -1,0 +1,53 @@
+name: Tests
+
+# Runs the full pytest suite against a pinned ComfyUI release. The "Test suite"
+# job is a required status check on main, so a pull request cannot merge until
+# it passes. Live Modal and Vast.ai canaries skip themselves without credentials.
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  COMFYUI_VERSION: v0.46.0
+  PYTHON_VERSION: "3.14"
+
+jobs:
+  test-suite:
+    name: Test suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out ComfyUI-Modal
+        uses: actions/checkout@v5
+
+      - name: Check out ComfyUI ${{ env.COMFYUI_VERSION }}
+        run: |
+          git clone --quiet --depth 1 --branch "$COMFYUI_VERSION" \
+            https://github.com/comfyanonymous/ComfyUI.git "$RUNNER_TEMP/ComfyUI"
+          echo "COMFYUI_ROOT=$RUNNER_TEMP/ComfyUI" >> "$GITHUB_ENV"
+
+      - name: Set up uv and Python ${{ env.PYTHON_VERSION }}
+        uses: astral-sh/setup-uv@v6
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          enable-cache: true
+          cache-dependency-glob: pyproject.toml
+
+      - name: Install test dependencies (CPU-only torch)
+        run: |
+          uv venv --python "$PYTHON_VERSION"
+          uv pip install --torch-backend cpu -r pyproject.toml --extra remote --group test
+
+      - name: Run the test suite
+        run: uv run --no-sync pytest -ra

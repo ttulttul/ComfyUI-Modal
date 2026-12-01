@@ -1,5 +1,11 @@
 # Learnings
 
+## 2026-12-01: CI must not depend on the developer's ComfyUI checkout
+
+- The test harness and `cloud_comfy_bootstrap._LOCAL_COMFYUI_ROOT` both fall back to `~/git/ComfyUI`. A local run with `COMFYUI_ROOT` set to another checkout still imported `comfy_api` from `~/git/ComfyUI`. A faithful CI rehearsal therefore needs `HOME` pointed at an empty directory as well as `COMFYUI_ROOT`. Run that way against a clean ComfyUI `v0.46.0` clone, the suite passed unchanged.
+- On Linux, an unconstrained `torch` resolves to the multi-gigabyte CUDA build. The CI job installs with `uv pip install --torch-backend cpu -r pyproject.toml --extra remote --group test`, which resolves `torch==…+cpu`. `uv.lock` and `.python-version` are excluded by the allowlist `.gitignore`, so CI pins Python 3.14 explicitly.
+- The allowlist `.gitignore` defines the Comfy registry pack, so workflow files are force-added (`git add -f`), like `publish_action.yml`, rather than allowlisted into the published node.
+
 ## 2026-12-01: Derived mapped payloads must keep list counts for whole-list inputs
 
 - `comfy_list_input_counts` (from the `INPUT_IS_LIST` proxy) is what lets the cloud deliver a multi-item boundary input as a real ComfyUI list rather than one constant. Static, mapped-phase, lane-seed, and per-item payloads are built from the component payload. Phase payloads are built fresh and never carried the counts, and the item and static deep copies deliberately dropped them.
