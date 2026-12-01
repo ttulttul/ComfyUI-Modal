@@ -1899,3 +1899,140 @@ def test_container_pool_key_shares_snapshots_per_runtime_kind(
         modal_deployment_module._container_pool_key(worker_affinity_key)
         == expected_pool_key
     )
+
+
+_MISSING_APP_MESSAGE = (
+    "Lookup failed for Cls 'ModelStager' from the 'comfy-modal-sync-x-gpu-b200-plus' "
+    "app: App 'comfy-modal-sync-x-gpu-b200-plus' not found in environment 'main'."
+)
+
+
+def test_protocol_lookup_joins_auto_deploy_when_app_was_stopped(
+    modal_deployment_module: Any,
+    monkeypatch: Any,
+) -> None:
+    """Regression: a sibling component stopped the app to replace it mid-prompt.
+
+    The CPU ModelStager probe then failed with NotFoundError. The implicit-mapping
+    preflight must join the in-flight auto-deploy instead of failing.
+    """
+    modal = pytest.importorskip("modal")
+    deployed_engine = object()
+    deploy_errors: list[BaseException] = []
+
+    def missing_app(payload: dict[str, Any]) -> Any:
+        """Simulate the stopped app during replacement."""
+        raise modal.exception.NotFoundError(_MISSING_APP_MESSAGE)
+
+    def auto_deploy(payload: dict[str, Any], error: BaseException) -> Any:
+        """Record the auto-deploy join and return the ready engine."""
+        deploy_errors.append(error)
+        return deployed_engine
+
+    monkeypatch.setattr(
+        modal_deployment_module, "_lookup_protocol_current_remote_engine", missing_app
+    )
+    monkeypatch.setattr(modal_deployment_module, "_auto_deploy_modal_app", auto_deploy)
+    monkeypatch.setattr(
+        modal_deployment_module,
+        "_settings_for_payload",
+        lambda payload: types.SimpleNamespace(auto_deploy=True),
+    )
+
+    engine = modal_deployment_module._lookup_protocol_current_remote_engine_or_auto_deploy(
+        {"component_id": "530:6"}
+    )
+
+    assert engine is deployed_engine
+    assert len(deploy_errors) == 1
+    assert "not found in environment" in str(deploy_errors[0])
+
+
+@pytest.mark.parametrize(
+    ("message", "auto_deploy"),
+    [
+        (_MISSING_APP_MESSAGE, False),
+        ("Remote traceback: RemoteSubgraphExecutionError not found", True),
+    ],
+)
+def test_protocol_lookup_reraises_when_auto_deploy_cannot_help(
+    modal_deployment_module: Any,
+    monkeypatch: Any,
+    message: str,
+    auto_deploy: bool,
+) -> None:
+    """Disabled auto-deploy and non-deployment errors still surface unchanged."""
+    modal = pytest.importorskip("modal")
+
+    def failing_lookup(payload: dict[str, Any]) -> Any:
+        """Raise the parametrized lookup failure."""
+        raise modal.exception.NotFoundError(message)
+
+    monkeypatch.setattr(
+        modal_deployment_module, "_lookup_protocol_current_remote_engine", failing_lookup
+    )
+    monkeypatch.setattr(
+        modal_deployment_module,
+        "_auto_deploy_modal_app",
+        lambda payload, error: pytest.fail("auto-deploy must not run"),
+    )
+    monkeypatch.setattr(
+        modal_deployment_module,
+        "_settings_for_payload",
+        lambda payload: types.SimpleNamespace(auto_deploy=auto_deploy),
+    )
+
+    with pytest.raises(modal.exception.NotFoundError):
+        modal_deployment_module._lookup_protocol_current_remote_engine_or_auto_deploy(
+            {"component_id": "530:6"}
+        )
+
+
+def test_implicit_mapping_preflight_uses_auto_deploy_aware_lookup(
+    remote_modal_app_module: Any,
+    monkeypatch: Any,
+) -> None:
+    """The implicitly mapped dispatch path validates through the auto-deploy-aware lookup."""
+    pytest.importorskip("modal")
+    preflight_payloads: list[dict[str, Any]] = []
+
+    async def fake_implicit_mapping(payload: dict[str, Any], kwargs_payload: bytes) -> bytes:
+        """Stand in for per-item implicit mapped execution."""
+        return b"mapped"
+
+    monkeypatch.setattr(
+        remote_modal_app_module,
+        "_lookup_protocol_current_remote_engine_or_auto_deploy",
+        preflight_payloads.append,
+    )
+    monkeypatch.setattr(
+        remote_modal_app_module,
+        "_lookup_protocol_current_remote_engine",
+        lambda payload: pytest.fail("bare protocol lookup must not be used"),
+    )
+    monkeypatch.setattr(
+        remote_modal_app_module,
+        "_split_batch_boundary_inputs",
+        lambda payload, hydrated_inputs: ({"remote_input_0": [1, 2]}, 2),
+    )
+    monkeypatch.setattr(
+        remote_modal_app_module,
+        "_invoke_implicitly_mapped_subgraph_async",
+        fake_implicit_mapping,
+    )
+    monkeypatch.setattr(
+        remote_modal_app_module,
+        "get_settings",
+        lambda: types.SimpleNamespace(execution_mode="remote"),
+    )
+    payload = {"component_id": "530:6", "payload_kind": "subgraph"}
+
+    result = asyncio.run(
+        remote_modal_app_module.invoke_remote_engine_async(
+            payload,
+            remote_modal_app_module.serialize_node_inputs({}),
+        )
+    )
+
+    assert result == b"mapped"
+    assert preflight_payloads == [payload]

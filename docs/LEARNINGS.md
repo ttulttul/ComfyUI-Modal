@@ -1,5 +1,9 @@
 # Learnings
 
+## 2026-12-01: Every Modal lookup path must tolerate a sibling's in-flight app replacement
+
+- When one component finds the deployed GPU app out of date, it stops the app and redeploys. For the roughly 20 seconds that takes, every lookup against that app raises `NotFoundError ... App '<name>' not found in environment 'main'`. The ordinary and warmup dispatch paths catch that as a missing deployment and join the shared auto-deploy, which waits for one already in flight. The implicit-mapping preflight in `invoke_remote_engine_async` called `_lookup_protocol_current_remote_engine` bare. A concurrently dispatched, implicitly mapped component therefore failed the prompt with a `ModelStager` lookup error, while its siblings waited and succeeded.
+- `_lookup_protocol_current_remote_engine_or_auto_deploy` now owns that recovery: missing deployment plus `auto_deploy` means join `_auto_deploy_modal_app`, and anything else re-raises. New lookup call sites should use it rather than the bare lookup.
 ## 2026-12-01: Empty lists need scheduler list counts at proxy boundaries
 
 - ComfyUI delivers a linked empty list to an `INPUT_IS_LIST` node as `[]`. The proxy kept the empty value but only recorded counts above one. The cloud therefore treated the serialized empty list as a single constant and passed `[[]]` to the consumer.
