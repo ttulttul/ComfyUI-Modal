@@ -11,6 +11,7 @@ REMOTE_PROTOCOL_MAGIC = b"CRMTRPC1"
 REMOTE_PROTOCOL_VERSION = 1
 BOUNDARY_INPUT_SIGNATURES_KEY = "__comfy_modal_boundary_input_signatures__"
 COMFY_LIST_INPUT_COUNTS_KEY = "comfy_list_input_counts"
+SYNCHRONIZED_FILES_PAYLOAD_KEY = "synchronized_files"
 PRIMITIVE_WIDGET_INPUT_TYPES = frozenset({"INT", "FLOAT", "BOOLEAN", "STRING"})
 _FRAME_HEADER = struct.Struct(">8sBQ")
 _MAX_FRAME_BYTES = 16 * 1024**3

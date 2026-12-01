@@ -10,6 +10,7 @@ from typing import Any, Callable
 
 try:
     from . import cloud_prompt_execution as _prompt_execution
+    from .remote_protocol import SYNCHRONIZED_FILES_PAYLOAD_KEY
     from .serialization import (
         join_mapped_values_for_scheduler,
         payload_mapped_input_specs,
@@ -17,6 +18,7 @@ try:
     )
 except ImportError:  # pragma: no cover - flat Modal-container import.
     import cloud_prompt_execution as _prompt_execution
+    from remote_protocol import SYNCHRONIZED_FILES_PAYLOAD_KEY
     from serialization import (
         join_mapped_values_for_scheduler,
         payload_mapped_input_specs,
@@ -78,6 +80,11 @@ def _shared_subgraph_payload_fields(payload: dict[str, Any]) -> dict[str, Any]:
     snapshot_profile_key = payload.get("snapshot_profile_key")
     if isinstance(snapshot_profile_key, str) and snapshot_profile_key.strip():
         shared_fields["snapshot_profile_key"] = snapshot_profile_key.strip()
+    synchronized_files = payload.get(SYNCHRONIZED_FILES_PAYLOAD_KEY)
+    if synchronized_files:
+        shared_fields[SYNCHRONIZED_FILES_PAYLOAD_KEY] = copy.deepcopy(
+            synchronized_files
+        )
     remote_session = payload.get("remote_session")
     if remote_session is not None:
         shared_fields["remote_session"] = copy.deepcopy(remote_session)

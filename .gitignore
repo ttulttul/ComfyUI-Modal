@@ -16,6 +16,7 @@
 !/cloud_execution_control.py
 !/cloud_image_env.py
 !/cloud_list_inputs.py
+!/cloud_synchronized_files.py
 !/cloud_mapped_execution.py
 !/cloud_node_output_cache.py
 !/cloud_prompt_execution.py
@@ -104,6 +105,7 @@
 !/sync_hashing.py
 !/sync_protocols.py
 !/sync_r2_transfer.py
+!/synchronized_folders.py
 !/torch_inference.py
 !/vast_api.py
 !/vast_config_node.py

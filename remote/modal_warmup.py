@@ -16,6 +16,7 @@ import threading
 import time
 from typing import Any, Callable, Iterator, Mapping
 
+from ..remote_protocol import SYNCHRONIZED_FILES_PAYLOAD_KEY
 from ..settings import (
     get_settings,
     modal_deployment_app_name,
@@ -563,6 +564,9 @@ def _build_prompt_warmup_request(payload: dict[str, Any]) -> dict[str, Any] | No
         "volume_reload_marker": payload.get("volume_reload_marker"),
         "uploaded_volume_paths": list(payload.get("uploaded_volume_paths", [])),
         "custom_nodes_bundle": payload.get("custom_nodes_bundle"),
+        SYNCHRONIZED_FILES_PAYLOAD_KEY: list(
+            payload.get(SYNCHRONIZED_FILES_PAYLOAD_KEY) or []
+        ),
         "loader_prewarm_plans": loader_prewarm_plans,
         "llm_prewarm_plans": llm_prewarm_plans,
         "snapshot_profile_key": snapshot_profile_key,

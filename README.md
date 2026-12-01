@@ -49,6 +49,7 @@ The back-end layer is pluggable. Each provider implements only host discovery, p
   - [Modal LLM](#modal-llm)
   - [Modal Endpoint Chat](#modal-endpoint-chat)
 - [Asset And Custom Node Sync](#asset-and-custom-node-sync)
+  - [Synchronizing Extra Folders](#synchronizing-extra-folders)
   - [Optional Cloudflare R2 Backing Cache](#optional-cloudflare-r2-backing-cache)
 - [Configuration](#configuration)
 - [Troubleshooting](#troubleshooting)
@@ -126,7 +127,8 @@ New workflows declare every available remote capacity pool explicitly:
 1. Add a **Remote Execution Configurator** node.
 2. Add any number of **Modal Configuration**, **Vast.ai Configuration**, and **SSH Configuration** nodes.
 3. Optionally add an **R2 Storage Configuration** node to provide shared object storage to Vast.ai and SSH targets.
-4. Connect every capacity and storage node's `REMOTE_CONFIGURATION` output to the configurator's growing input group.
+4. Optionally add one **Synchronize Folder** node per extra folder that remote workers need (see [Synchronizing Extra Folders](#synchronizing-extra-folders)).
+5. Connect every capacity, storage, and folder node's `REMOTE_CONFIGURATION` output to the configurator's growing input group.
 
 The connected graph is authoritative. Connecting only Modal configurations produces a Modal-only plan; connecting several providers lets the planner choose among all of them. Each capacity configuration has its own name and limit, so one workflow can offer several Modal GPU types, several independent Vast marketplace searches, and several SSH hosts at the same time. Storage configurations are sibling values in the same configurator but never become scheduler targets or contribute capacity. All configuration nodes are concrete ComfyUI v3 data nodes, so the branch remains valid when ComfyUI executes it after queue-time planning.
 
@@ -557,6 +559,12 @@ Public files need no token. For private or gated files, set `HF_TOKEN` in the lo
 The worker-side materializer is part of the versioned runtime source. Rebuild and publish the SSH/Vast worker image after upgrading before expecting an already configured Vast deployment to use this path.
 
 Custom-node sync is enabled by default in remote mode. When enabled, Modal-Sync packages `custom_nodes/` as content-addressed code archives per package, with package-owned model artifacts (`.pth`, `.safetensors`, `.gguf`, `.onnx`) stored separately so a code edit never re-uploads a multi-gigabyte model. Nested virtual environments, caches, compiled artifacts, and logs are excluded. When a synced package has a `requirements.txt`, those requirements are folded into the worker image build (with `-r` includes followed; pip options and constraints ignored).
+
+### Synchronizing Extra Folders
+
+Some custom nodes open files directly from a folder of their own, such as `models/Nudenet`, instead of taking a model filename as an input. Prompt-driven sync cannot see those files. For such nodes, add a **Synchronize Folder** node, set `folder_path` to the folder relative to the local ComfyUI folder (for example `models/Nudenet`), and connect its output to a `configuration_N` input of the **Remote Execution Configurator**.
+
+At queue time every file beneath that folder (excluding dot-files and dot-folders) is uploaded through the same content-addressed sync, so unchanged files are never re-uploaded. Before each remote execution, the worker links every file to the same relative path inside its ComfyUI folder, for example `/root/comfyui_src/models/Nudenet/nudenet.onnx`. An existing regular file at that path in the worker image is left untouched. Absolute paths, `~`, and `..` segments are rejected, and a folder that does not exist fails the queue request with a validation error.
 
 ### Optional Cloudflare R2 Backing Cache
 

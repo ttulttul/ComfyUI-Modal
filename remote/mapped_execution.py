@@ -10,7 +10,10 @@ import logging
 import threading
 from typing import Any, Awaitable, Callable, Mapping
 
-from ..remote_protocol import COMFY_LIST_INPUT_COUNTS_KEY
+from ..remote_protocol import (
+    COMFY_LIST_INPUT_COUNTS_KEY,
+    SYNCHRONIZED_FILES_PAYLOAD_KEY,
+)
 from ..serialization import (
     deserialize_node_inputs,
     deserialize_node_outputs,
@@ -164,6 +167,11 @@ def _shared_subgraph_payload_fields(payload: dict[str, Any]) -> dict[str, Any]:
     snapshot_profile_key = payload.get("snapshot_profile_key")
     if isinstance(snapshot_profile_key, str) and snapshot_profile_key.strip():
         shared_fields["snapshot_profile_key"] = snapshot_profile_key.strip()
+    synchronized_files = payload.get(SYNCHRONIZED_FILES_PAYLOAD_KEY)
+    if synchronized_files:
+        shared_fields[SYNCHRONIZED_FILES_PAYLOAD_KEY] = copy.deepcopy(
+            synchronized_files
+        )
     remote_session = payload.get("remote_session")
     if remote_session is not None:
         shared_fields["remote_session"] = copy.deepcopy(remote_session)

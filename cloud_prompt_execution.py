@@ -26,6 +26,7 @@ try:
         _patched_folder_paths_absolute_lookup,
         _rewrite_modal_asset_references,
     )
+    from .cloud_synchronized_files import materialize_synchronized_files
     from .cloud_node_output_cache import (
         _PersistedNodeCacheRestoreState,
         _boundary_output_node_ids,
@@ -105,6 +106,7 @@ except ImportError:  # pragma: no cover - flat Modal-container import.
         _patched_folder_paths_absolute_lookup,
         _rewrite_modal_asset_references,
     )
+    from cloud_synchronized_files import materialize_synchronized_files
     from cloud_node_output_cache import (
         _PersistedNodeCacheRestoreState,
         _boundary_output_node_ids,
@@ -678,6 +680,7 @@ def _execute_node_locally_raw(
     custom_nodes_root = _extract_custom_nodes_bundle(
         node_data.get("custom_nodes_bundle")
     )
+    materialize_synchronized_files(node_data)
     _ensure_comfy_runtime_initialized(custom_nodes_root)
     kwargs = _rewrite_modal_asset_references(deserialize_node_inputs(kwargs_payload))
     component_id = str(
@@ -1422,6 +1425,7 @@ def execute_subgraph_locally(
         custom_nodes_root = _extract_custom_nodes_bundle(
             payload.get("custom_nodes_bundle")
         )
+        materialize_synchronized_files(payload)
         _ensure_comfy_runtime_initialized(custom_nodes_root)
         with _timed_phase("deserialize_boundary_inputs", component=component_id):
             hydrated_inputs = deserialize_node_inputs(kwargs_payload)
