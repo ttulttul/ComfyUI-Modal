@@ -764,6 +764,8 @@ For full local development including the remote and Apple-local extras, use `uv 
 
 The **Tests** workflow (`.github/workflows/tests.yml`) runs the full suite on every pull request to `main`, on every push to `main`, and on demand. It runs on Ubuntu with Python 3.14, CPU-only PyTorch, the `remote` extra, and a ComfyUI checkout pinned by `COMFYUI_VERSION` (currently `v0.46.0`). Its **Test suite** job is a required status check on `main`, so a pull request cannot merge until the suite passes. To test against a newer ComfyUI release, change `COMFYUI_VERSION` in the workflow and let the pull request's run validate it.
 
+On a machine with neither CUDA nor Apple MPS, the test harness puts ComfyUI in `--cpu` mode before `comfy.model_management` chooses a device. To rehearse the CI configuration on a Mac, run `COMFY_MODAL_TEST_FORCE_CPU=1 COMFYUI_ROOT=<checkout> uv run pytest`.
+
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) maps each subsystem to the module that owns it. [docs/LEARNINGS.md](docs/LEARNINGS.md) records design decisions and lessons learned from live runs.
 
 ### Vast.ai API Simulator
