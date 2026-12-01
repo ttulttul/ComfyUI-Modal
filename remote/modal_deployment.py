@@ -890,6 +890,35 @@ def _lookup_protocol_current_remote_engine(payload: dict[str, Any]) -> Any:
         payload,
     )
 
+def _lookup_protocol_current_remote_engine_or_auto_deploy(
+    payload: dict[str, Any],
+) -> Any:
+    """Return a protocol-current engine, waiting for or starting auto-deploy if needed.
+
+    Another component may have just stopped an out-of-date app to replace it, or
+    the app may not exist yet. In both cases the lookup reports a missing
+    deployment; join the shared auto-deploy (which waits for one already in
+    flight) instead of failing the component.
+    """
+    lookup_error_types = _modal_lookup_error_types()
+    if not lookup_error_types:
+        return _lookup_protocol_current_remote_engine(payload)
+    try:
+        return _lookup_protocol_current_remote_engine(payload)
+    except lookup_error_types as exc:
+        if not (
+            _settings_for_payload(payload).auto_deploy
+            and _is_missing_modal_deployment_error(exc)
+        ):
+            raise
+        logger.warning(
+            "Modal app lookup found no deployment for component=%s; joining "
+            "auto-deploy before dispatch: %s",
+            payload.get("component_id"),
+            exc,
+        )
+        return _auto_deploy_modal_app(payload, exc)
+
 def _modal_auto_deploy_state(
     deploy_key: tuple[str, str | None],
 ) -> _ModalAutoDeployState:
