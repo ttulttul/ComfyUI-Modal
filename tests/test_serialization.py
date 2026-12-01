@@ -399,3 +399,59 @@ def test_join_mapped_latents_adapts_batches_to_scheduler_list_contract(
     assert len(heterogeneous_result) == 2
     assert heterogeneous_result[0]["samples"].shape == (1, 4, 32, 32)
     assert heterogeneous_result[1]["samples"].shape == (1, 4, 35, 35)
+
+
+def test_mapped_items_with_several_image_results_join_into_one_flat_list(
+    serialization_module: Any,
+) -> None:
+    """Regression: per-item result lists must not nest inside the joined proxy list.
+
+    Each mapped item ran VAEDecode once per prompt, so each item returned a list
+    of differently sized images. The local SaveImageTextDataSetToFolder node then
+    received ``[[img, ...], [img, ...]]`` and failed with "Expected torch.Tensor".
+    """
+    torch = pytest.importorskip("torch")
+    item_0 = [torch.zeros(1, 4, 4, 3), torch.ones(1, 4, 4, 3)]
+    item_1 = [torch.full((1, 6, 5, 3), 2.0), torch.full((1, 6, 5, 3), 3.0)]
+
+    joined = serialization_module.join_mapped_values_for_scheduler(
+        [item_0, item_1],
+        io_type="IMAGE",
+        is_list=False,
+        scheduler_is_list=True,
+    )
+
+    assert isinstance(joined, list)
+    assert [tensor.shape for tensor in joined] == [
+        (1, 4, 4, 3),
+        (1, 4, 4, 3),
+        (1, 6, 5, 3),
+        (1, 6, 5, 3),
+    ]
+    assert [float(tensor.flatten()[0]) for tensor in joined] == [0.0, 1.0, 2.0, 3.0]
+
+
+def test_mapped_multi_results_keep_order_with_single_result_items(
+    serialization_module: Any,
+) -> None:
+    """An item with one result and an item with several flatten in item order."""
+    joined = serialization_module.join_mapped_values(
+        ["only-a", ["b-1", "b-2"]],
+        "STRING",
+        is_list=False,
+    )
+
+    assert joined == ["only-a", "b-1", "b-2"]
+
+
+def test_conditioning_item_lists_are_not_flattened(serialization_module: Any) -> None:
+    """A single CONDITIONING value is itself a list, so item boundaries are kept."""
+    values = [
+        [["cond-a", {"pooled_output": "pool-a"}]],
+        [["cond-b", {"pooled_output": "pool-b"}]],
+    ]
+
+    joined = serialization_module.join_mapped_values(values, "CONDITIONING", is_list=False)
+
+    assert serialization_module.is_mapped_output_value(joined)
+    assert serialization_module.unwrap_mapped_output_value(joined) == values

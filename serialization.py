@@ -24,6 +24,22 @@ _VIDEO_KIND = "video"
 _NESTED_TENSOR_PAYLOAD_VERSION = 1
 _VIDEO_PAYLOAD_VERSION = 1
 _BATCHABLE_TENSOR_IO_TYPES = frozenset({"IMAGE", "MASK", "NOISE", "SIGMAS"})
+# Types whose single ComfyUI value is never a Python list, so a list-valued
+# per-item output can only mean the node ran several times inside that item.
+_NON_LIST_SINGLE_VALUE_IO_TYPES = frozenset(
+    {
+        "AUDIO",
+        "BOOLEAN",
+        "FLOAT",
+        "IMAGE",
+        "INT",
+        "LATENT",
+        "MASK",
+        "SIGMAS",
+        "STRING",
+        "VIDEO",
+    }
+)
 _BINARY_ENVELOPE_MAGIC = b"CMODALB1"
 _BINARY_ENVELOPE_VERSION = 1
 _BINARY_HEADER_LENGTH_BYTES = 8
@@ -781,12 +797,40 @@ def _join_mapped_values_as_list(values: Sequence[Any]) -> list[Any]:
     return list(values)
 
 
+def _per_item_values_hold_several_results(values: Sequence[Any], io_type: str) -> bool:
+    """Return whether any mapped item produced several results for one output slot."""
+    return io_type in _NON_LIST_SINGLE_VALUE_IO_TYPES and any(
+        type(value) is list for value in values
+    )
+
+
+def _flatten_per_item_results(values: Sequence[Any]) -> list[Any]:
+    """Concatenate each item's results in order, keeping single results as one entry."""
+    flattened: list[Any] = []
+    for value in values:
+        if type(value) is list:
+            flattened.extend(value)
+            continue
+        flattened.append(value)
+    return flattened
+
+
 def join_mapped_values(values: Sequence[Any], io_type: str, is_list: bool) -> Any:
     """Reassemble ordered per-item mapped outputs into one proxy output value."""
     if not values:
         raise ValueError("Mapped execution produced no outputs to aggregate.")
 
     normalized_io_type = str(io_type)
+    if not is_list and _per_item_values_hold_several_results(values, normalized_io_type):
+        flattened_results = _flatten_per_item_results(values)
+        logger.info(
+            "Flattening %d mapped %s item outputs into a %d-entry ComfyUI list because "
+            "items ran their producer several times.",
+            len(values),
+            normalized_io_type,
+            len(flattened_results),
+        )
+        return flattened_results
     if normalized_io_type == "CONDITIONING":
         return MappedOutputValue(
             items=tuple(copy.deepcopy(value) for value in values),

@@ -1,5 +1,10 @@
 # Learnings
 
+## 2026-12-01: A mapped item can return several results for one non-list output
+
+- Inside an implicitly mapped component, a node can receive ComfyUI lists (for example 16 prompts per mapped image), so ComfyUI runs it once per list entry. The cloud then collapses that output slot to a Python list of results even though the node's output is not declared `is_list`. The host joined per-item IMAGE values with `torch.cat` only when every value was a tensor, and otherwise kept the item values as a list. That produced `[[img, ...], [img, ...]]`, and a local `SaveImageTextDataSetToFolder` failed with `Expected torch.Tensor, got <class 'list'>`. The sibling STRING output was declared `is_list` and was flattened, so the two lists also stopped lining up.
+- For types whose single value is never a Python list (IMAGE, LATENT, MASK, STRING, INT, ...), a list-valued per-item output can only mean several results. `join_mapped_values` now flattens those in item order, rather than concatenating, because sizes may differ and each result is its own ComfyUI list entry. CONDITIONING and untyped outputs keep their item boundaries because one value of those types can legitimately be a list.
+
 ## 2026-12-01: Cross-container bridges for custom runtime objects need a producer-local rebuild
 
 - A mapped component's lanes can land on different Modal containers. A lane on a container that never ran the producer cannot use the live session value and must recover the bridge from its durable record. Only fixed lists of types had a cheap recovery: serializable values (`IMAGE`, `LATENT`, …) are stored, and `CLIP`/`MODEL`/`NOISE`/`SAMPLER`/`VAE` get a plan that re-runs just the producing node's closure. A custom-node object such as NudeNet's loaded ONNX model fell through to replaying the entire producer component.
