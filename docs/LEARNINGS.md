@@ -1,5 +1,11 @@
 # Learnings
 
+## 2026-12-01: Cross-container bridges for custom runtime objects need a producer-local rebuild
+
+- A mapped component's lanes can land on different Modal containers. A lane on a container that never ran the producer cannot use the live session value and must recover the bridge from its durable record. Only fixed lists of types had a cheap recovery: serializable values (`IMAGE`, `LATENT`, …) are stored, and `CLIP`/`MODEL`/`NOISE`/`SAMPLER`/`VAE` get a plan that re-runs just the producing node's closure. A custom-node object such as NudeNet's loaded ONNX model fell through to replaying the entire producer component.
+- That replay was then refused by the sampler guard, but the guard matched by name: `KSamplerSelect`, which only builds a sampler object, sat elsewhere in the producer component and contains "sampler". The workflow failed with "Remote session bridge replay would rerun a sampler component" even though no denoising would have been repeated.
+- Any output type the transport cannot serialize now gets the producer-closure rehydration plan, which still refuses a closure containing real sampling. Sampling is now judged by whether a sampler-named registered class outputs `LATENT`, read from the already-loaded `nodes` module. An unregistered class falls back to the conservative name match. Single-node plans carry the Synchronize Folder manifest so a loader can find its files on whichever worker rebuilds it.
+
 ## 2026-12-01: Some custom nodes bypass `folder_paths`, so prompt-driven sync cannot find their models
 
 - NudeNet's loader registers a `Nudenet` folder but then opens `os.path.join(models_dir/Nudenet, model)` directly, and `.onnx` is not one of the prompt-sync model extensions. The remote worker therefore failed with `NO_SUCHFILE ... /root/comfyui_src/models/Nudenet/nudenet.onnx`. No rewrite of the prompt's widget value could fix it, because the node never resolves the value through ComfyUI's path lookup.
