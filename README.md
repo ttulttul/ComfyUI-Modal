@@ -752,7 +752,7 @@ The test group installs real PyAV and the same ComfyUI support-library pins as w
 Tests look for ComfyUI in `COMFYUI_ROOT` first, then `COMFY_MODAL_COMFYUI_ROOT`, then an installed parent checkout, then `~/git/ComfyUI`. To run against a temporary checkout:
 
 ```bash
-git clone --depth 1 https://github.com/comfyanonymous/ComfyUI.git /tmp/comfyui-modal-test/ComfyUI
+git clone --depth 1 --branch v0.46.0 https://github.com/comfyanonymous/ComfyUI.git /tmp/comfyui-modal-test/ComfyUI
 UV_PROJECT_ENVIRONMENT=/tmp/comfyui-modal-test-env uv sync --group test
 COMFYUI_ROOT=/tmp/comfyui-modal-test/ComfyUI \
   /tmp/comfyui-modal-test-env/bin/python -m pytest
@@ -761,6 +761,22 @@ COMFYUI_ROOT=/tmp/comfyui-modal-test/ComfyUI \
 For full local development including the remote and Apple-local extras, use `uv sync --extra remote --extra local-apple --group test`.
 
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) maps each subsystem to the module that owns it. [docs/LEARNINGS.md](docs/LEARNINGS.md) records design decisions and lessons learned from live runs.
+
+### Differential workflow tests
+
+The default test run compares outputs from the plain ComfyUI scheduler and the
+rewritten prompt across representative local and remote placements. The harness
+uses deterministic CPU fixtures, the real prompt rewriter and cloud executor,
+and an in-memory transport with durable state that survives simulated worker
+recycling. It needs a ComfyUI v0.46.0 checkout and does not contact Modal.
+
+Use `-m exhaustive` to run just the larger placement matrix. It covers all
+assignments on graphs up to eight nodes and uses seeded pairwise sampling on
+larger graphs. Set `COMFY_MODAL_TEST_EXHAUSTIVE=1` to include it in the full suite.
+
+```bash
+COMFYUI_ROOT=/path/to/comfyui-v0.46.0 COMFY_MODAL_TEST_FORCE_CPU=1 uv run pytest -m exhaustive
+```
 
 ### Vast.ai API Simulator
 

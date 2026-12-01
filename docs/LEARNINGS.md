@@ -1,5 +1,10 @@
 # Learnings
 
+## 2026-12-01: Empty lists need scheduler list counts at proxy boundaries
+
+- ComfyUI delivers a linked empty list to an `INPUT_IS_LIST` node as `[]`. The proxy kept the empty value but only recorded counts above one. The cloud therefore treated the serialized empty list as a single constant and passed `[[]]` to the consumer.
+- The proxy now records zero as well as multi-item counts. The cloud uses a scheduler list marker for zero and preserves singleton unwrapping. The differential test `test_empty_boundary_list` checks the plain and rewritten workflows against the same nonempty downstream output.
+
 ## 2026-12-01: Derived mapped payloads must keep list counts for whole-list inputs
 
 - `comfy_list_input_counts` (from the `INPUT_IS_LIST` proxy) is what lets the cloud deliver a multi-item boundary input as a real ComfyUI list rather than one constant. Static, mapped-phase, lane-seed, and per-item payloads are built from the component payload. Phase payloads are built fresh and never carried the counts, and the item and static deep copies deliberately dropped them.
