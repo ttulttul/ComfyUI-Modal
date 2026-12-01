@@ -328,157 +328,174 @@ def _build_node_output_cache_signature_from_key_set_sync(
     ]
 
 
+class _UnhashableKeyPart:
+    """Sentinel type marking a cache-signature fragment that cannot be persisted."""
+
+    def __repr__(self) -> str:
+        """Return a readable sentinel name for debug logging."""
+        return "<unhashable>"
+
+
+UNHASHABLE_KEY_PART = _UnhashableKeyPart()
+
+
+def _log_unhashable_child(
+    *,
+    path: str,
+    reason: str,
+    child_path: str,
+    parent: Any,
+    key: str | None = None,
+) -> None:
+    """Log why a container fragment became unhashable because of one child."""
+    key_field = f" key={key}" if key is not None else ""
+    _emit_cloud_info(
+        "Node output cache canonicalization path=%s result=unhashable reason=%s%s child_path=%s parent_type=%s parent_value=%s",
+        path,
+        reason,
+        key_field,
+        child_path,
+        type(parent).__name__,
+        _node_output_cache_value_preview(parent),
+    )
+
+
+def _canonicalize_float_key_part(value: float) -> Any:
+    """Return a JSON-safe representation of one float, including NaN and infinities."""
+    if math.isnan(value):
+        return {"kind": "float", "value": "nan"}
+    if math.isinf(value):
+        return {"kind": "float", "value": "inf" if value > 0 else "-inf"}
+    return value
+
+
+def _canonicalize_sequence_key_part(
+    value: list[Any] | tuple[Any, ...],
+    *,
+    path: str,
+) -> Any:
+    """Canonicalize a list or tuple, propagating any unhashable child."""
+    kind = "tuple" if isinstance(value, tuple) else "list"
+    items: list[Any] = []
+    for index, item in enumerate(value):
+        child_path = f"{path}[{index}]"
+        canonical_item = _canonicalize_node_output_cache_key_part(item, path=child_path)
+        if canonical_item is UNHASHABLE_KEY_PART:
+            _log_unhashable_child(
+                path=path, reason=f"{kind}-child", child_path=child_path, parent=value
+            )
+            return UNHASHABLE_KEY_PART
+        items.append(canonical_item)
+    return {"kind": kind, "items": items}
+
+
+def _canonicalize_dict_key_part(value: dict[Any, Any], *, path: str) -> Any:
+    """Canonicalize a dict in key order, propagating any unhashable key or value."""
+    items: list[dict[str, Any]] = []
+    for key in sorted(value):
+        rendered_key = _node_output_cache_value_preview(key, max_chars=48)
+        key_path = f"{path}.key[{rendered_key}]"
+        value_path = f"{path}[{rendered_key}]"
+        canonical_key = _canonicalize_node_output_cache_key_part(key, path=key_path)
+        if canonical_key is UNHASHABLE_KEY_PART:
+            _log_unhashable_child(
+                path=path, reason="dict-key", child_path=key_path, parent=value
+            )
+            return UNHASHABLE_KEY_PART
+        canonical_value = _canonicalize_node_output_cache_key_part(
+            value[key], path=value_path
+        )
+        if canonical_value is UNHASHABLE_KEY_PART:
+            _log_unhashable_child(
+                path=path,
+                reason="dict-value",
+                key=rendered_key,
+                child_path=value_path,
+                parent=value,
+            )
+            return UNHASHABLE_KEY_PART
+        items.append({"key": canonical_key, "value": canonical_value})
+    return {"kind": "dict", "items": items}
+
+
+def _canonicalize_frozenset_key_part(value: frozenset[Any], *, path: str) -> Any:
+    """Canonicalize a frozenset into an order-independent sorted item list."""
+    canonical_items: list[Any] = []
+    ordered_items = sorted(
+        value,
+        key=lambda item: _node_output_cache_value_preview(item, max_chars=120),
+    )
+    for index, item in enumerate(ordered_items):
+        child_path = f"{path}{{{index}}}"
+        canonical_item = _canonicalize_node_output_cache_key_part(item, path=child_path)
+        if canonical_item is UNHASHABLE_KEY_PART:
+            _log_unhashable_child(
+                path=path, reason="frozenset-child", child_path=child_path, parent=value
+            )
+            return UNHASHABLE_KEY_PART
+        canonical_items.append(canonical_item)
+    canonical_items.sort(
+        key=lambda item: json.dumps(item, sort_keys=True, separators=(",", ":"))
+    )
+    return {"kind": "frozenset", "items": canonical_items}
+
+
+def _is_torch_tensor(value: Any) -> bool:
+    """Return whether `value` is a torch tensor, tolerating a missing torch install."""
+    try:
+        import torch
+    except ModuleNotFoundError:
+        return False
+    return isinstance(value, torch.Tensor)
+
+
+def _log_unhashable_leaf(path: str, reason: str, value: Any) -> None:
+    """Log a leaf fragment that cannot be represented in a persisted cache key."""
+    _emit_cloud_info(
+        "Node output cache canonicalization path=%s result=unhashable reason=%s type=%s value=%s",
+        path,
+        reason,
+        type(value).__name__,
+        _node_output_cache_value_preview(value),
+    )
+
+
 def _canonicalize_node_output_cache_key_part(
     value: Any,
     *,
     path: str = "root",
-) -> Any | None:
-    """Return a JSON-stable representation of one CacheKeySetInputSignature fragment."""
-    value_type_name = type(value).__name__
-    if value_type_name == "Unhashable":
-        _emit_cloud_info(
-            "Node output cache canonicalization path=%s result=unhashable reason=comfy-unhashable-marker type=%s value=%s",
-            path,
-            value_type_name,
-            _node_output_cache_value_preview(value),
-        )
-        return None
+) -> Any:
+    """Return a JSON-stable form of one cache-signature fragment.
+
+    Returns `UNHASHABLE_KEY_PART` when the fragment cannot be persisted. A
+    plain `None` is valid signature data (for example a boundary input with no
+    structural source signature) and canonicalizes to JSON `null`.
+    """
+    if type(value).__name__ == "Unhashable":
+        _log_unhashable_leaf(path, "comfy-unhashable-marker", value)
+        return UNHASHABLE_KEY_PART
     if value is None or isinstance(value, bool | int | str):
         return value
     if isinstance(value, float):
-        if math.isnan(value):
-            return {"kind": "float", "value": "nan"}
-        if math.isinf(value):
-            return {"kind": "float", "value": "inf" if value > 0 else "-inf"}
-        return value
+        return _canonicalize_float_key_part(value)
     if isinstance(value, bytes):
-        return {
-            "kind": "bytes",
-            "value": base64.b64encode(value).decode("ascii"),
-        }
-    try:
-        import torch
-    except ModuleNotFoundError:
-        torch = None
-    if torch is not None and isinstance(value, torch.Tensor):
+        return {"kind": "bytes", "value": base64.b64encode(value).decode("ascii")}
+    if _is_torch_tensor(value):
         return _tensor_cache_key_digest(value)
-    if isinstance(value, tuple):
-        items = []
-        for index, item in enumerate(value):
-            child_path = f"{path}[{index}]"
-            canonical_item = _canonicalize_node_output_cache_key_part(
-                item,
-                path=child_path,
-            )
-            if canonical_item is None:
-                _emit_cloud_info(
-                    "Node output cache canonicalization path=%s result=unhashable reason=tuple-child child_path=%s parent_type=%s parent_value=%s",
-                    path,
-                    child_path,
-                    value_type_name,
-                    _node_output_cache_value_preview(value),
-                )
-                return None
-            items.append(canonical_item)
-        return {"kind": "tuple", "items": items}
-    if isinstance(value, list):
-        items = []
-        for index, item in enumerate(value):
-            child_path = f"{path}[{index}]"
-            canonical_item = _canonicalize_node_output_cache_key_part(
-                item,
-                path=child_path,
-            )
-            if canonical_item is None:
-                _emit_cloud_info(
-                    "Node output cache canonicalization path=%s result=unhashable reason=list-child child_path=%s parent_type=%s parent_value=%s",
-                    path,
-                    child_path,
-                    value_type_name,
-                    _node_output_cache_value_preview(value),
-                )
-                return None
-            items.append(canonical_item)
-        return {"kind": "list", "items": items}
+    if isinstance(value, list | tuple):
+        return _canonicalize_sequence_key_part(value, path=path)
     if isinstance(value, dict):
-        items: list[dict[str, Any]] = []
-        for key in sorted(value):
-            rendered_key = _node_output_cache_value_preview(key, max_chars=48)
-            key_path = f"{path}.key[{rendered_key}]"
-            value_path = f"{path}[{rendered_key}]"
-            canonical_key = _canonicalize_node_output_cache_key_part(
-                key,
-                path=key_path,
-            )
-            canonical_value = _canonicalize_node_output_cache_key_part(
-                value[key],
-                path=value_path,
-            )
-            if canonical_key is None:
-                _emit_cloud_info(
-                    "Node output cache canonicalization path=%s result=unhashable reason=dict-key child_path=%s parent_type=%s parent_value=%s",
-                    path,
-                    key_path,
-                    value_type_name,
-                    _node_output_cache_value_preview(value),
-                )
-                return None
-            if canonical_value is None:
-                _emit_cloud_info(
-                    "Node output cache canonicalization path=%s result=unhashable reason=dict-value key=%s child_path=%s parent_type=%s parent_value=%s",
-                    path,
-                    rendered_key,
-                    value_path,
-                    value_type_name,
-                    _node_output_cache_value_preview(value),
-                )
-                return None
-            items.append({"key": canonical_key, "value": canonical_value})
-        return {"kind": "dict", "items": items}
+        return _canonicalize_dict_key_part(value, path=path)
     if isinstance(value, frozenset):
-        canonical_items: list[Any] = []
-        for index, item in enumerate(
-            sorted(
-                value,
-                key=lambda item: _node_output_cache_value_preview(item, max_chars=120),
-            )
-        ):
-            child_path = f"{path}{{{index}}}"
-            canonical_item = _canonicalize_node_output_cache_key_part(
-                item,
-                path=child_path,
-            )
-            if canonical_item is None:
-                _emit_cloud_info(
-                    "Node output cache canonicalization path=%s result=unhashable reason=frozenset-child child_path=%s parent_type=%s parent_value=%s",
-                    path,
-                    child_path,
-                    value_type_name,
-                    _node_output_cache_value_preview(value),
-                )
-                return None
-            canonical_items.append(canonical_item)
-        canonical_items.sort(
-            key=lambda item: json.dumps(
-                item,
-                sort_keys=True,
-                separators=(",", ":"),
-            )
-        )
-        return {"kind": "frozenset", "items": canonical_items}
-    _emit_cloud_info(
-        "Node output cache canonicalization path=%s result=unhashable reason=unsupported-type type=%s value=%s",
-        path,
-        value_type_name,
-        _node_output_cache_value_preview(value),
-    )
-    return None
+        return _canonicalize_frozenset_key_part(value, path=path)
+    _log_unhashable_leaf(path, "unsupported-type", value)
+    return UNHASHABLE_KEY_PART
 
 
 def _node_output_cache_key(signature: Any) -> str | None:
     """Return the persisted Modal Dict key for one ComfyUI cache signature."""
     canonical_signature = _canonicalize_node_output_cache_key_part(signature)
-    if canonical_signature is None:
+    if canonical_signature is UNHASHABLE_KEY_PART:
         return None
     signature_payload = json.dumps(
         canonical_signature,
