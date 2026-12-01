@@ -23,12 +23,17 @@ def carry_comfy_list_input_counts(
     target_payload: dict[str, Any],
     *,
     excluded_input_names: Iterable[str] = (),
+    restrict_to_received: bool = True,
 ) -> None:
     """Copy multi-item list counts into a derived phase, item, or static payload.
 
     Only inputs the target actually receives keep their counts. Inputs split per
     mapped item arrive as single items and must lose them, or the remote side
     would expect a whole list where one item arrives.
+
+    Pass ``restrict_to_received=False`` for an intermediate payload whose phases
+    declare their own boundary inputs: a phase-only input does not appear in the
+    intermediate payload's top-level ``boundary_inputs``.
     """
     target_payload.pop(COMFY_LIST_INPUT_COUNTS_KEY, None)
     counts = source_payload.get(COMFY_LIST_INPUT_COUNTS_KEY)
@@ -44,7 +49,8 @@ def carry_comfy_list_input_counts(
     kept = {
         str(name): count
         for name, count in counts.items()
-        if str(name) in received and str(name) not in excluded
+        if (str(name) in received or not restrict_to_received)
+        and str(name) not in excluded
     }
     if kept:
         target_payload[COMFY_LIST_INPUT_COUNTS_KEY] = kept

@@ -311,3 +311,45 @@ def test_mapped_item_and_static_payloads_drop_counts_for_inputs_they_lack(
     assert "comfy_list_input_counts" not in item_payload
     assert "comfy_list_input_counts" not in static_payload
     assert payload["comfy_list_input_counts"] == {"remote_input_0": 3}
+
+
+def test_implicit_hybrid_seed_phase_keeps_phase_only_list_counts(
+    extension_package: object,
+) -> None:
+    """Regression: a list input declared only by the static phase must keep its count.
+
+    In workflow component 530:12__mapped, ``remote_input_3`` (4 texts) feeds
+    CLIPTextEncode only inside ``static_phase``; the top-level boundary inputs
+    list just the split inputs. Filtering the intermediate hybrid payload by its
+    top-level inputs dropped the count, and the lane-seed static phase again
+    received the 4 texts as one constant.
+    """
+    mapped_execution = importlib.import_module(
+        f"{PACKAGE_NAME}.remote.mapped_execution"
+    )
+    payload = {
+        "component_id": "530:12",
+        "boundary_inputs": [_boundary("remote_input_5")],
+        "boundary_outputs": [],
+        "comfy_list_input_counts": {"remote_input_5": 4, "remote_input_3": 4},
+        "static_phase": {
+            "component_node_ids": ["1"],
+            "subgraph_prompt": {"1": {"class_type": "CLIPTextEncode", "inputs": {}}},
+            "boundary_inputs": [_boundary("remote_input_3")],
+            "boundary_outputs": [],
+            "execute_node_ids": ["1"],
+        },
+    }
+
+    hybrid_payload = mapped_execution._build_implicit_hybrid_payload(
+        payload,
+        split_input_names=["remote_input_5"],
+        static_execute_node_ids=["1"],
+        mapped_execute_node_ids=[],
+    )
+    seed_payload = mapped_execution._build_phase_subgraph_payload(
+        hybrid_payload, "static_phase", "530:12__mapped::seed:2"
+    )
+
+    assert hybrid_payload["comfy_list_input_counts"] == {"remote_input_3": 4}
+    assert seed_payload["comfy_list_input_counts"] == {"remote_input_3": 4}
