@@ -1,5 +1,10 @@
 # Learnings
 
+## 2026-12-01: Empty lists need scheduler list counts at proxy boundaries
+
+- ComfyUI delivers a linked empty list to an `INPUT_IS_LIST` node as `[]`. The proxy kept the empty value but only recorded counts above one. The cloud therefore treated the serialized empty list as a single constant and passed `[[]]` to the consumer.
+- The proxy now records zero as well as multi-item counts. The cloud uses a scheduler list marker for zero and preserves singleton unwrapping. The differential test `test_empty_boundary_list` checks the plain and rewritten workflows against the same nonempty downstream output.
+
 ## 2026-12-01: CI must not depend on the developer's ComfyUI checkout
 
 - The test harness and `cloud_comfy_bootstrap._LOCAL_COMFYUI_ROOT` both fall back to `~/git/ComfyUI`. A local run with `COMFYUI_ROOT` set to another checkout still imported `comfy_api` from `~/git/ComfyUI`. A faithful CI rehearsal therefore needs `HOME` pointed at an empty directory as well as `COMFYUI_ROOT`. Run that way against a clean ComfyUI `v0.46.0` clone, the suite passed unchanged.

@@ -82,11 +82,11 @@ def _normalize_proxy_kwargs(kwargs: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _comfy_list_input_counts(kwargs: Mapping[str, Any]) -> dict[str, int]:
-    """Return item counts for INPUT_IS_LIST proxy inputs that carry several items."""
+    """Return item counts for INPUT_IS_LIST proxy inputs that are not singletons."""
     return {
         str(input_name): len(input_value)
         for input_name, input_value in kwargs.items()
-        if isinstance(input_value, list) and len(input_value) > 1
+        if isinstance(input_value, list) and len(input_value) != 1
     }
 
 
@@ -94,12 +94,12 @@ def _attach_comfy_list_input_counts(
     payload: Mapping[str, Any],
     kwargs: Mapping[str, Any],
 ) -> Mapping[str, Any]:
-    """Record multi-item list inputs so the remote prompt can deliver them as lists."""
+    """Record empty or multi-item list inputs so the remote prompt can deliver them as lists."""
     counts = _comfy_list_input_counts(kwargs)
     if not counts:
         return payload
     logger.info(
-        "Forwarding multi-item ComfyUI list inputs for component=%s counts=%s.",
+        "Forwarding ComfyUI list inputs for component=%s counts=%s.",
         payload.get("component_id"),
         counts,
     )

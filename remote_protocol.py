@@ -25,7 +25,7 @@ def carry_comfy_list_input_counts(
     excluded_input_names: Iterable[str] = (),
     restrict_to_received: bool = True,
 ) -> None:
-    """Copy multi-item list counts into a derived phase, item, or static payload.
+    """Copy empty and multi-item list counts into a derived phase, item, or static payload.
 
     Only inputs the target actually receives keep their counts. Inputs split per
     mapped item arrive as single items and must lose them, or the remote side

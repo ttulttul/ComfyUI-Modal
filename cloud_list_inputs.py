@@ -1,7 +1,7 @@
-"""Deliver multi-item ComfyUI list boundary inputs to remote nodes as real lists.
+"""Deliver ComfyUI list boundary inputs to remote nodes as real lists.
 
 The host proxy is an ``INPUT_IS_LIST`` node, so it sees every input as a list
-of scheduler items. When an input holds more than one item, the proxy records
+of scheduler items. When an input holds zero or several items, the proxy records
 its item count in the payload. The cloud injects such values into the remote
 prompt as a :class:`ComfyListInput` constant. ComfyUI's ``get_input_data``
 normally wraps every constant as ``[value]``, which would hand an
@@ -24,15 +24,15 @@ _LIST_INPUT_PLACEHOLDER = "__comfy_modal_list_input__"
 
 
 class ComfyListInput(list[Any]):
-    """Prompt constant holding several scheduler items for one node input."""
+    """Prompt constant holding zero or several scheduler items for one node input."""
 
 
 def comfy_list_input_count(counts: Any, proxy_input_name: str) -> int | None:
-    """Return the recorded multi-item count for one proxy input, if any."""
+    """Return the recorded scheduler list count for one proxy input, if any."""
     if not isinstance(counts, Mapping):
         return None
     count = counts.get(proxy_input_name)
-    if isinstance(count, bool) or not isinstance(count, int) or count < 2:
+    if isinstance(count, bool) or not isinstance(count, int) or count < 0 or count == 1:
         return None
     return count
 
