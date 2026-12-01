@@ -47,6 +47,8 @@ WORKFLOW_MODAL_CONFIG_KEY = "comfy_modal"
 WORKFLOW_MODAL_GPU_KEY = "gpu"
 DEFAULT_MODAL_GPU = "RTX-PRO-6000"
 DEFAULT_MODAL_SECRET_NAME = "comfy"
+# Modal Dict objects may be up to 100 MiB; keep persisted node outputs well below that.
+DEFAULT_NODE_OUTPUT_CACHE_MAX_BYTES = 10 * 1024 * 1024
 _LEGACY_BASE_APP_GPU = "A100"
 _MODAL_APP_NAME_MAX_LENGTH = 64
 _MODAL_GPU_SLUG_MAX_LENGTH = 28
@@ -136,7 +138,7 @@ class ModalSyncSettings:
     invocation_dict_name: str = "comfy-modal-sync-invocations"
     sync_index_dict_name: str = "comfy-modal-sync-sync-index"
     snapshot_profile_dict_name: str = "comfy-modal-sync-snapshot-profiles"
-    node_output_cache_max_bytes: int = 5 * 1024 * 1024
+    node_output_cache_max_bytes: int = DEFAULT_NODE_OUTPUT_CACHE_MAX_BYTES
     bridge_inline_max_bytes: int = 4 * 1024 * 1024
     invocation_result_inline_max_bytes: int = 4 * 1024 * 1024
     terminate_container_on_error: bool = True
@@ -643,7 +645,7 @@ def _get_settings_cached(
         ),
         node_output_cache_max_bytes=_read_int_env(
             "COMFY_MODAL_NODE_CACHE_MAX_BYTES",
-            5 * 1024 * 1024,
+            DEFAULT_NODE_OUTPUT_CACHE_MAX_BYTES,
         ),
         bridge_inline_max_bytes=max(
             0,
