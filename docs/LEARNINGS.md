@@ -1,5 +1,11 @@
 # Learnings
 
+## 2026-12-01: `None` must not double as the cache-key "unhashable" marker
+
+- The persisted node-output cache canonicalizer returned `None` both for a literal `None` and to mean "this fragment cannot be persisted". A transportable boundary input (MASK, IMAGE, LATENT, ...) fed through a session-bridge ref carries `{"source_signature": None, "remote_session_refs": ...}`, so every such signature, and every downstream node whose ancestry included it (KSampler, VAEDecode, ...), was silently classified `key-unhashable` and never written or restored. One production log showed all 52,556 unhashable events coming from that single `source_signature` field.
+- Use a dedicated sentinel object for "unhashable" and let `None` canonicalize to JSON `null`. Persisted key bytes for previously hashable signatures are unchanged, so existing Modal Dict entries remain valid.
+- When diagnosing "same workflow re-executes remotely", grep the container logs for `Node output cache (lookup|write)` and tally `result=`/`reason=`; the leaf `canonicalization ... reason=` line names the exact offending field.
+
 ## 2026-11-23: Custom-node dependency installation on Modal
 
 - `git+https` requirements need the system Git executable in the worker image; installing GitPython does not provide it.
