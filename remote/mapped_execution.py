@@ -10,6 +10,7 @@ import logging
 import threading
 from typing import Any, Awaitable, Callable, Mapping
 
+from ..remote_protocol import COMFY_LIST_INPUT_COUNTS_KEY
 from ..serialization import (
     deserialize_node_inputs,
     deserialize_node_outputs,
@@ -380,6 +381,7 @@ def _build_mapped_item_payload(
             item_count=item_count,
         )
     item_payload = copy.deepcopy(payload)
+    item_payload.pop(COMFY_LIST_INPUT_COUNTS_KEY, None)
     item_payload["payload_kind"] = "subgraph"
     item_payload[
         "component_id"
@@ -485,6 +487,7 @@ def _build_static_mapped_payload(payload: dict[str, Any]) -> dict[str, Any]:
             suppress_status_stream=True,
         )
     static_payload = copy.deepcopy(payload)
+    static_payload.pop(COMFY_LIST_INPUT_COUNTS_KEY, None)
     static_payload["payload_kind"] = "subgraph"
     static_payload[
         "component_id"
