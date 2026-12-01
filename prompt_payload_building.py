@@ -6,6 +6,7 @@ import copy
 import logging
 import uuid
 from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 if __package__:
@@ -39,6 +40,7 @@ if __package__:
         RemoteComponentPlan,
         StaticToMappedBoundarySpec,
     )
+    from .remote_protocol import SYNCHRONIZED_FILES_PAYLOAD_KEY
     from .session_state import RemoteSessionHandle
     from .settings import ModalSyncSettings
     from .sync_engine import SyncedAsset
@@ -73,6 +75,7 @@ else:  # pragma: no cover - flat import inside the Modal container.
         RemoteComponentPlan,
         StaticToMappedBoundarySpec,
     )
+    from remote_protocol import SYNCHRONIZED_FILES_PAYLOAD_KEY
     from session_state import RemoteSessionHandle
     from settings import ModalSyncSettings
     from sync_engine import SyncedAsset
@@ -95,6 +98,18 @@ class _PayloadBuildContext:
     uploaded_volume_paths: list[str]
     terminate_container_on_error: bool
     nodes_module: Any
+    synchronized_files: tuple[dict[str, str], ...] = ()
+
+
+def _attach_synchronized_files(
+    payload: dict[str, Any],
+    context: _PayloadBuildContext,
+) -> None:
+    """Add the Synchronize Folder manifest to one executable payload when present."""
+    if context.synchronized_files:
+        payload[SYNCHRONIZED_FILES_PAYLOAD_KEY] = [
+            dict(entry) for entry in context.synchronized_files
+        ]
 
 
 def _remote_worker_affinity_group(
@@ -149,6 +164,7 @@ def _build_subgraph_payload(
         "terminate_container_on_error": context.terminate_container_on_error,
         "custom_nodes_bundle": context.custom_nodes_bundle_path,
     }
+    _attach_synchronized_files(payload, context)
     if remote_session is not None:
         payload["remote_session"] = copy.deepcopy(remote_session)
     if clear_remote_session:
@@ -804,6 +820,7 @@ def _build_component_payload(
     terminate_container_on_error: bool,
     nodes_module: Any,
     remote_session: dict[str, Any] | None = None,
+    synchronized_files: Sequence[Mapping[str, str]] = (),
 ) -> dict[str, Any]:
     """Build the serialized execution payload for one remote component."""
     context = _PayloadBuildContext(
@@ -822,6 +839,7 @@ def _build_component_payload(
         uploaded_volume_paths=uploaded_volume_paths,
         terminate_container_on_error=terminate_container_on_error,
         nodes_module=nodes_module,
+        synchronized_files=tuple(dict(entry) for entry in synchronized_files),
     )
     split_phases = _build_phase_payloads_for_transportable_splits(
         component, context, remote_session
@@ -832,6 +850,7 @@ def _build_component_payload(
         )
 
     payload = _build_base_component_payload(component, context, remote_session)
+    _attach_synchronized_files(payload, context)
     _log_component_payload(component, context, payload)
     if not component.mapped_boundary_input_name:
         return _attach_snapshot_profile_key(payload, settings)

@@ -1,5 +1,12 @@
 # Learnings
 
+## 2026-12-01: Some custom nodes bypass `folder_paths`, so prompt-driven sync cannot find their models
+
+- NudeNet's loader registers a `Nudenet` folder but then opens `os.path.join(models_dir/Nudenet, model)` directly, and `.onnx` is not one of the prompt-sync model extensions. The remote worker therefore failed with `NO_SUCHFILE ... /root/comfyui_src/models/Nudenet/nudenet.onnx`. No rewrite of the prompt's widget value could fix it, because the node never resolves the value through ComfyUI's path lookup.
+- The general fix is declarative: a `Synchronize Folder` configuration names a ComfyUI-relative folder. Each file is uploaded through the ordinary content-addressed `sync_file`, which brings deduplication, the sync index, and R2 along for free. The payload carries a `synchronized_files` manifest of `{relative_path, remote_path}` pairs, and the worker symlinks each stored copy into the same relative path under its ComfyUI root before execution.
+- The manifest has to reach every executable payload variant: ordinary, split-phase, mapped-phase (`_shared_subgraph_payload_fields` on both host and cloud), and warmup payloads. Its remote paths must also join `_payload_volume_paths`, so that the existing Modal Volume reload and committed read-through logic covers freshly uploaded folder files exactly as it covers prompt assets.
+- The worker-side root lookup falls back to the local ComfyUI checkout, so materialization must only create or refresh symlinks and never replace a regular file.
+
 ## 2026-12-01: Multi-item list boundary inputs must reach remote nodes as ComfyUI lists
 
 - The host proxy is an `INPUT_IS_LIST` node, so it sees every boundary input as a list of scheduler items. It unwraps one-item lists but forwards an N-item list as a plain Python list. The cloud then injected that list as a prompt constant, and ComfyUI's `execution.get_input_data` wraps every constant as `[value]`. A remote `INPUT_IS_LIST` node such as `SaveImageTextDataSetToFolder` therefore received `images=[[img0, img1, ...]]` and failed with `Expected torch.Tensor, got <class 'list'>`. Non-list nodes were also run once with the whole list instead of once per item.

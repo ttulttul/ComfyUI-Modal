@@ -6,6 +6,7 @@ import logging
 import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from pathlib import PurePosixPath
 from typing import Any
 
 if __package__:
@@ -124,6 +125,46 @@ class R2StorageBackingConfiguration(StorageBackingConfiguration):
             "jurisdiction": self.jurisdiction,
             "key_prefix": self.key_prefix,
             "write_back_mode": self.write_back_mode,
+        }
+
+
+def normalize_synchronized_folder_path(raw_path: str) -> str:
+    """Return a canonical ComfyUI-relative POSIX folder path or raise ValueError."""
+    candidate = str(raw_path).strip().replace("\\", "/").strip("/")
+    if not candidate:
+        raise ValueError("Synchronize Folder requires a folder path such as models/Nudenet.")
+    if str(raw_path).strip().startswith(("/", "~")) or re.match(r"^[A-Za-z]:", candidate):
+        raise ValueError(
+            f"Synchronize Folder path {raw_path!r} must be relative to the ComfyUI folder."
+        )
+    parts = PurePosixPath(candidate).parts
+    if any(part in {"", ".", ".."} for part in parts):
+        raise ValueError(
+            f"Synchronize Folder path {raw_path!r} must not contain '.' or '..' segments."
+        )
+    return "/".join(parts)
+
+
+@dataclass(frozen=True)
+class SynchronizedFolderConfiguration(RemoteExecutionConfiguration):
+    """Declare a ComfyUI-relative folder mirrored into every remote environment."""
+
+    folder_path: str
+
+    def __post_init__(self) -> None:
+        """Canonicalize and validate the ComfyUI-relative folder path."""
+        super().__post_init__()
+        object.__setattr__(
+            self, "folder_path", normalize_synchronized_folder_path(self.folder_path)
+        )
+
+    def to_safe_dict(self) -> dict[str, Any]:
+        """Return the folder declaration for plans and diagnostics."""
+        return {
+            "configuration_id": self.configuration_id,
+            "display_name": self.display_name,
+            "configuration_kind": "synchronized_folder",
+            "folder_path": self.folder_path,
         }
 
 
@@ -310,6 +351,11 @@ class RemoteConfigurationSet:
                 "Each storage provider may appear only once in a Remote Execution "
                 "Configurator."
             )
+        folder_paths = [folder.folder_path for folder in self.synchronized_folders]
+        if len(folder_paths) != len(set(folder_paths)):
+            raise ValueError(
+                "Each folder may appear in only one Synchronize Folder configuration."
+            )
 
     @property
     def capacity_configurations(self) -> tuple[RemoteConfiguration, ...]:
@@ -329,6 +375,15 @@ class RemoteConfigurationSet:
             if isinstance(configuration, StorageBackingConfiguration)
         )
 
+    @property
+    def synchronized_folders(self) -> tuple[SynchronizedFolderConfiguration, ...]:
+        """Return ComfyUI-relative folders mirrored into remote environments."""
+        return tuple(
+            configuration
+            for configuration in self.configurations
+            if isinstance(configuration, SynchronizedFolderConfiguration)
+        )
+
     def to_safe_list(self) -> list[dict[str, Any]]:
         """Return ordered credential-free configuration metadata."""
         return [
@@ -345,5 +400,7 @@ __all__ = [
     "R2StorageBackingConfiguration",
     "SshRemoteConfiguration",
     "StorageBackingConfiguration",
+    "SynchronizedFolderConfiguration",
     "VastRemoteConfiguration",
+    "normalize_synchronized_folder_path",
 ]
