@@ -15,6 +15,7 @@
 !/cloud_durable_invocation.py
 !/cloud_execution_control.py
 !/cloud_image_env.py
+!/cloud_list_inputs.py
 !/cloud_mapped_execution.py
 !/cloud_node_output_cache.py
 !/cloud_prompt_execution.py

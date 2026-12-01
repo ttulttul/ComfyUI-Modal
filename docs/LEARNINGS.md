@@ -1,5 +1,11 @@
 # Learnings
 
+## 2026-12-01: Multi-item list boundary inputs must reach remote nodes as ComfyUI lists
+
+- The host proxy is an `INPUT_IS_LIST` node, so it sees every boundary input as a list of scheduler items. It unwraps one-item lists but forwards an N-item list as a plain Python list. The cloud then injected that list as a prompt constant, and ComfyUI's `execution.get_input_data` wraps every constant as `[value]`. A remote `INPUT_IS_LIST` node such as `SaveImageTextDataSetToFolder` therefore received `images=[[img0, img1, ...]]` and failed with `Expected torch.Tensor, got <class 'list'>`. Non-list nodes were also run once with the whole list instead of once per item.
+- The proxy now records `comfy_list_input_counts` (`{proxy_input_name: N}`) in the payload. The cloud injects a matching value as a `ComfyListInput` marker, and a wrapper around `execution.get_input_data` hands its items to the node as a real scheduler list, exactly as if an upstream node had a list output. The wrapper swaps the marker for a placeholder before calling ComfyUI so a two-item `[str, int]` list is never mistaken for a link.
+- Only the proxy can tell "N items" from "one value that is itself a list" (for example CONDITIONING), so the record is explicit rather than inferred from the value's type. Per-item and static mapped payloads drop it because they no longer carry the whole list. Phase payloads never copy it.
+
 ## 2026-12-01: `None` must not double as the cache-key "unhashable" marker
 
 - The persisted node-output cache canonicalizer returned `None` both for a literal `None` and to mean "this fragment cannot be persisted". A transportable boundary input (MASK, IMAGE, LATENT, ...) fed through a session-bridge ref carries `{"source_signature": None, "remote_session_refs": ...}`, so every such signature, and every downstream node whose ancestry included it (KSampler, VAEDecode, ...), was silently classified `key-unhashable` and never written or restored. One production log showed all 52,556 unhashable events coming from that single `source_signature` field.
