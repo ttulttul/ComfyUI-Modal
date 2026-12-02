@@ -10,12 +10,14 @@ if __package__:
     from .remote_configurations import RemoteConfiguration, RemoteConfigurationSet
     from .remote_hosts import SshHostConfig
     from .sync_engine import SyncedAsset
+    from .synchronized_folders import SynchronizedFile
     from .vast_service import VastService
 else:  # pragma: no cover - flat import inside the Modal container.
     from execution_environments import ExecutionAssignment
     from remote_configurations import RemoteConfiguration, RemoteConfigurationSet
     from remote_hosts import SshHostConfig
     from sync_engine import SyncedAsset
+    from synchronized_folders import SynchronizedFile
     from vast_service import VastService
 
 
@@ -203,6 +205,7 @@ class _EnvironmentAssetPreparationResult:
     custom_nodes_bundle: SyncedAsset | None
     component_prompts: dict[str, dict[str, Any]]
     assets_by_component_id: dict[str, list[SyncedAsset]]
+    synchronized_files: tuple[SynchronizedFile, ...] = ()
 
 
 @dataclass(frozen=True)

@@ -11,13 +11,15 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+TEST_COMFYUI_ROOT = os.getenv("COMFYUI_ROOT")
+os.environ.setdefault("COMFY_MODAL_EXECUTION_MODE", "local")
 PACKAGE_NAME = "comfyui_modal_sync_under_test"
 os.environ.setdefault("COMFY_MODAL_APP_NAME", "comfy-modal-sync")
 
 
 def _comfyui_root() -> Path:
     """Return the ComfyUI checkout to expose during tests."""
-    configured_root = os.getenv("COMFYUI_ROOT")
+    configured_root = TEST_COMFYUI_ROOT
     if configured_root:
         return Path(configured_root).expanduser().resolve()
     preferred_root = Path.home() / "git" / "ComfyUI"
@@ -27,12 +29,66 @@ def _comfyui_root() -> Path:
 
 
 def _ensure_import_paths() -> None:
-    """Add the repository and local ComfyUI checkout to sys.path when present."""
+    """Add the repository and local ComfyUI checkout to sys.path when present.
+
+    ComfyUI must not be importable while pytest collects the package: the
+    repo-root ``__init__.py`` only falls back to its import-safe stub when
+    ``comfy_api`` is missing. Fixtures therefore add the path lazily, and CPU
+    mode is selected here, before any ComfyUI device selection can run.
+    """
     if str(REPO_ROOT) not in sys.path:
         sys.path.insert(0, str(REPO_ROOT))
     comfyui_root = _comfyui_root()
-    if comfyui_root.exists() and str(comfyui_root) not in sys.path:
+    if comfyui_root.exists():
+        if str(comfyui_root) in sys.path:
+            sys.path.remove(str(comfyui_root))
         sys.path.insert(0, str(comfyui_root))
+    _use_comfy_cpu_mode_without_accelerator()
+
+
+def _accelerator_available() -> bool:
+    """Return whether torch can reach a CUDA or Apple MPS device."""
+    import torch
+
+    mps_backend = getattr(torch.backends, "mps", None)
+    return bool(
+        torch.cuda.is_available()
+        or (mps_backend is not None and mps_backend.is_available())
+    )
+
+
+def _use_comfy_cpu_mode_without_accelerator() -> None:
+    """Put ComfyUI in --cpu mode before model_management selects a device.
+
+    ComfyUI only enters CPU mode through ``args.cpu``. Without it, importing
+    ``comfy.model_management`` on a Linux host with CPU-only torch (such as a CI
+    runner) calls ``torch.cuda.current_device()`` and fails. Set
+    ``COMFY_MODAL_TEST_FORCE_CPU=1`` to rehearse that path on a machine with an
+    accelerator.
+    """
+    force_cpu = os.getenv("COMFY_MODAL_TEST_FORCE_CPU") == "1"
+    if not force_cpu and _accelerator_available():
+        return
+    try:
+        from comfy.cli_args import args
+    except ModuleNotFoundError:
+        return
+    args.cpu = True
+
+
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    """Skip the large differential matrix unless explicitly requested."""
+    import re
+
+    selected = config.option.markexpr or ""
+    if os.getenv("COMFY_MODAL_TEST_EXHAUSTIVE") == "1" or re.search(
+        r"\bexhaustive\b", selected
+    ):
+        return
+    skip = pytest.mark.skip(reason="Run with -m exhaustive to enable the full matrix")
+    for item in items:
+        if item.get_closest_marker("exhaustive"):
+            item.add_marker(skip)
 
 
 def _load_extension_package() -> object:
@@ -625,7 +681,9 @@ def modal_cloud_module() -> object:
     _ensure_import_paths()
     with pytest.MonkeyPatch.context() as patch:
         patch.setitem(sys.modules, "modal", None)
-        return importlib.import_module("comfyui_modal_sync_cloud")
+        module = importlib.import_module("comfyui_modal_sync_cloud")
+        _ensure_import_paths()
+        return module
 
 
 @pytest.fixture(scope="session")

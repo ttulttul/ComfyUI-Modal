@@ -49,6 +49,7 @@ The back-end layer is pluggable. Each provider implements only host discovery, p
   - [Modal LLM](#modal-llm)
   - [Modal Endpoint Chat](#modal-endpoint-chat)
 - [Asset And Custom Node Sync](#asset-and-custom-node-sync)
+  - [Synchronizing Extra Folders](#synchronizing-extra-folders)
   - [Optional Cloudflare R2 Backing Cache](#optional-cloudflare-r2-backing-cache)
 - [Configuration](#configuration)
 - [Troubleshooting](#troubleshooting)
@@ -126,7 +127,8 @@ New workflows declare every available remote capacity pool explicitly:
 1. Add a **Remote Execution Configurator** node.
 2. Add any number of **Modal Configuration**, **Vast.ai Configuration**, and **SSH Configuration** nodes.
 3. Optionally add an **R2 Storage Configuration** node to provide shared object storage to Vast.ai and SSH targets.
-4. Connect every capacity and storage node's `REMOTE_CONFIGURATION` output to the configurator's growing input group.
+4. Optionally add one **Synchronize Folder** node per extra folder that remote workers need (see [Synchronizing Extra Folders](#synchronizing-extra-folders)).
+5. Connect every capacity, storage, and folder node's `REMOTE_CONFIGURATION` output to the configurator's growing input group.
 
 The connected graph is authoritative. Connecting only Modal configurations produces a Modal-only plan; connecting several providers lets the planner choose among all of them. Each capacity configuration has its own name and limit, so one workflow can offer several Modal GPU types, several independent Vast marketplace searches, and several SSH hosts at the same time. Storage configurations are sibling values in the same configurator but never become scheduler targets or contribute capacity. All configuration nodes are concrete ComfyUI v3 data nodes, so the branch remains valid when ComfyUI executes it after queue-time planning.
 
@@ -459,7 +461,7 @@ Mapped progress is summarized on the global status pill and on a representative 
 
 #### Batches and lists without a marker
 
-Ordinary components without `Modal Map Input` preserve ComfyUI's normal zipped-batch behavior at the remote boundary. Semantic batches destined for aggregate consumers, such as the frame sequence feeding `CreateVideo`, stay intact instead of being split per item.
+Ordinary components without `Modal Map Input` preserve ComfyUI's normal zipped-batch behavior at the remote boundary. Semantic batches destined for aggregate consumers, such as `CreateVideo.images` and Viggle Remake's `RemakeConditioning.source`, stay intact instead of being split per item. Lists of complete clips, including mapped outputs and multi-item phase bridges, still map once per clip.
 
 ComfyUI-native lists made inside a remote component (for example several `UNETLoader` models joined by `Create List` into one sampler chain) keep working when the component is split into ordered phases. Each phase-bridge output that holds several list items records its item count, and the next phase fans out once per item, as if a `Modal Map Input` were in place.
 
@@ -542,9 +544,6 @@ For credential safety, the node accepts only HTTPS `modal.direct` origins, refus
 
 ## Asset And Custom Node Sync
 
-Symlinked custom-node directories are included in both content hashes and package archives under their logical package names. Ancestor cycles are skipped; separate aliases remain separate packages. Changes are detected on the next custom-node scan (normally after restarting ComfyUI), including when a linked target is edited or replaced.
-
-
 The sync engine looks for node inputs that resolve to model files ending in `.safetensors`, `.ckpt`, `.gguf`, `.pt`, or `.vae`. Absolute paths and model names resolvable through ComfyUI's `folder_paths` both work; arbitrary unresolved strings do not sync, and a remote-marked node depending on an unresolvable model filename fails at queue time rather than sending a broken remote request.
 
 Assets are content-addressed and uploaded once: repeated references across nodes and components share one hash and upload decision, and unchanged files are skipped on later runs. In local mode, a local mirror stands in for remote storage.
@@ -559,7 +558,13 @@ Public files need no token. For private or gated files, set `HF_TOKEN` in the lo
 
 The worker-side materializer is part of the versioned runtime source. Rebuild and publish the SSH/Vast worker image after upgrading before expecting an already configured Vast deployment to use this path.
 
-Custom-node sync is enabled by default in remote mode. When enabled, Modal-Sync packages `custom_nodes/` as content-addressed code archives per package, with package-owned model artifacts (`.pth`, `.safetensors`, `.gguf`, `.onnx`) stored separately so a code edit never re-uploads a multi-gigabyte model. Nested virtual environments, caches, compiled artifacts, and logs are excluded. When a synced package has a `requirements.txt`, those requirements are folded into the worker image build (with `-r` includes followed; pip options and constraints ignored).
+Custom-node sync is enabled by default in remote mode. When enabled, Modal-Sync packages `custom_nodes/` as content-addressed code archives per package, with package-owned model artifacts (`.pth`, `.safetensors`, `.gguf`, `.onnx`) stored separately so a code edit never re-uploads a multi-gigabyte model. Top-level symlinked custom-node directories are included in both content hashes and package archives under their logical package names; nested directory symlinks are followed only when they resolve inside that package's resolved root, ancestor cycles are skipped, and separate aliases remain separate packages. Changes are detected on the next custom-node scan (normally after restarting ComfyUI), including when a linked target is edited or retargeted. Nested virtual environments, caches, compiled artifacts, and logs are excluded. When a synced package has a `requirements.txt`, those requirements are folded into the worker image build (with `-r` includes followed; pip options and constraints ignored).
+
+### Synchronizing Extra Folders
+
+Some custom nodes open files directly from a folder of their own, such as `models/Nudenet`, instead of taking a model filename as an input. Prompt-driven sync cannot see those files. For such nodes, add a **Synchronize Folder** node, set `folder_path` to the folder relative to the local ComfyUI folder (for example `models/Nudenet`), and connect its output to a `configuration_N` input of the **Remote Execution Configurator**.
+
+At queue time every file beneath that folder (excluding dot-files and dot-folders) is uploaded through the same content-addressed sync, so unchanged files are never re-uploaded. Before each remote execution, the worker links every file to the same relative path inside its ComfyUI folder, for example `/root/comfyui_src/models/Nudenet/nudenet.onnx`. An existing regular file at that path in the worker image is left untouched. Absolute paths, `~`, and `..` segments are rejected, and a folder that does not exist fails the queue request with a validation error.
 
 ### Optional Cloudflare R2 Backing Cache
 
@@ -673,7 +678,7 @@ New workflow SSH host settings (destinations, cost, worker limits, VRAM reserve,
 | `COMFY_MODAL_INVOCATION_DICT_NAME` | `<app_name>-invocations` | Shared Modal `Dict` for idempotent invocation lifecycle and result metadata. |
 | `COMFY_MODAL_SYNC_INDEX_DICT_NAME` | `<app_name>-sync-index` | Shared Modal `Dict` for mirrored asset and bundle digests. |
 | `COMFY_MODAL_SNAPSHOT_PROFILE_DICT_NAME` | `<app_name>-snapshot-profiles` | Shared Modal `Dict` for loader snapshot profile records. |
-| `COMFY_MODAL_NODE_CACHE_MAX_BYTES` | `5242880` | Maximum raw output size eligible for persisted node caching; `0` disables. |
+| `COMFY_MODAL_NODE_CACHE_MAX_BYTES` | `10485760` | Maximum raw output size (10 MiB) eligible for persisted node caching in the Modal Dict, well below Modal's 100 MiB per-object limit; entries expire after 7 days without reads or writes. `0` disables. |
 | `COMFY_MODAL_BRIDGE_INLINE_MAX_BYTES` | `4194304` | Maximum serialized bridge value retained inline before Volume offload. |
 | `COMFY_MODAL_INVOCATION_RESULT_INLINE_MAX_BYTES` | `4194304` | Maximum completed invocation result retained inline before Volume offload. |
 
@@ -747,7 +752,7 @@ The test group installs real PyAV and the same ComfyUI support-library pins as w
 Tests look for ComfyUI in `COMFYUI_ROOT` first, then `COMFY_MODAL_COMFYUI_ROOT`, then an installed parent checkout, then `~/git/ComfyUI`. To run against a temporary checkout:
 
 ```bash
-git clone --depth 1 https://github.com/comfyanonymous/ComfyUI.git /tmp/comfyui-modal-test/ComfyUI
+git clone --depth 1 --branch v0.46.0 https://github.com/comfyanonymous/ComfyUI.git /tmp/comfyui-modal-test/ComfyUI
 UV_PROJECT_ENVIRONMENT=/tmp/comfyui-modal-test-env uv sync --group test
 COMFYUI_ROOT=/tmp/comfyui-modal-test/ComfyUI \
   /tmp/comfyui-modal-test-env/bin/python -m pytest
@@ -755,7 +760,29 @@ COMFYUI_ROOT=/tmp/comfyui-modal-test/ComfyUI \
 
 For full local development including the remote and Apple-local extras, use `uv sync --extra remote --extra local-apple --group test`.
 
+### Continuous Integration
+
+The **Tests** workflow (`.github/workflows/tests.yml`) runs the full suite on every pull request to `main`, on every push to `main`, and on demand. It runs on Ubuntu with Python 3.14, CPU-only PyTorch, the `remote` extra, and a ComfyUI checkout pinned by `COMFYUI_VERSION` (currently `v0.46.0`). Its **Test suite** job is a required status check on `main`, so a pull request cannot merge until the suite passes. To test against a newer ComfyUI release, change `COMFYUI_VERSION` in the workflow and let the pull request's run validate it.
+
+On a machine with neither CUDA nor Apple MPS, the test harness puts ComfyUI in `--cpu` mode before `comfy.model_management` chooses a device. To rehearse the CI configuration on a Mac, run `COMFY_MODAL_TEST_FORCE_CPU=1 COMFYUI_ROOT=<checkout> uv run pytest`.
+
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) maps each subsystem to the module that owns it. [docs/LEARNINGS.md](docs/LEARNINGS.md) records design decisions and lessons learned from live runs.
+
+### Differential workflow tests
+
+The default test run compares outputs from the plain ComfyUI scheduler and the
+rewritten prompt across representative local and remote placements. The harness
+uses deterministic CPU fixtures, the real prompt rewriter and cloud executor,
+and an in-memory transport with durable state that survives simulated worker
+recycling. It needs a ComfyUI v0.46.0 checkout and does not contact Modal.
+
+Use `-m exhaustive` to run just the larger placement matrix. It covers all
+assignments on graphs up to eight nodes and uses seeded pairwise sampling on
+larger graphs. Set `COMFY_MODAL_TEST_EXHAUSTIVE=1` to include it in the full suite.
+
+```bash
+COMFYUI_ROOT=/path/to/comfyui-v0.46.0 COMFY_MODAL_TEST_FORCE_CPU=1 uv run pytest -m exhaustive
+```
 
 ### Vast.ai API Simulator
 

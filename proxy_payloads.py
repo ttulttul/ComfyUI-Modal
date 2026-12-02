@@ -13,8 +13,10 @@ from typing import Any
 from comfy_api.latest import _io as io
 
 if __package__:
+    from .remote_protocol import COMFY_LIST_INPUT_COUNTS_KEY
     from .serialization import split_mapped_value
 else:  # pragma: no cover - flat import inside the Modal container.
+    from remote_protocol import COMFY_LIST_INPUT_COUNTS_KEY
     from serialization import split_mapped_value
 
 logger = logging.getLogger(__name__)
@@ -77,6 +79,31 @@ def _normalize_proxy_kwargs(kwargs: Mapping[str, Any]) -> dict[str, Any]:
         str(input_name): _unwrap_proxy_singleton(input_value)
         for input_name, input_value in kwargs.items()
     }
+
+
+def _comfy_list_input_counts(kwargs: Mapping[str, Any]) -> dict[str, int]:
+    """Return item counts for INPUT_IS_LIST proxy inputs that are not singletons."""
+    return {
+        str(input_name): len(input_value)
+        for input_name, input_value in kwargs.items()
+        if isinstance(input_value, list) and len(input_value) != 1
+    }
+
+
+def _attach_comfy_list_input_counts(
+    payload: Mapping[str, Any],
+    kwargs: Mapping[str, Any],
+) -> Mapping[str, Any]:
+    """Record empty or multi-item list inputs so the remote prompt can deliver them as lists."""
+    counts = _comfy_list_input_counts(kwargs)
+    if not counts:
+        return payload
+    logger.info(
+        "Forwarding ComfyUI list inputs for component=%s counts=%s.",
+        payload.get("component_id"),
+        counts,
+    )
+    return {**payload, COMFY_LIST_INPUT_COUNTS_KEY: counts}
 
 
 def _normalize_proxy_payload(payload: Any) -> Mapping[str, Any]:

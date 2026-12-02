@@ -1,5 +1,66 @@
 # Learnings
 
+## 2026-12-01: Symlinked custom-node packages must stay contained to each package root
+
+- Walking `custom_nodes/` with `os.walk` (default `followlinks=False`) skipped top-level symlinked packages, hashing a symlink-only staging directory as `SHA256(empty)` while per-package archive walks still packaged their files. Later scans therefore reused a stale manifest after linked sources were edited, added, or retargeted.
+- Unconditionally following all directory symlinks fixes the cache mismatch but widens the upload boundary: a nested directory symlink inside a package pointing outside that package would be archived and uploaded to remote storage.
+- `SyncHasher._iter_files` now follows top-level package directory symlinks (skipping ancestor links back to `custom_nodes/` or its parents), preserves logical alias paths, tracks resolved ancestors per branch to stop cycles, and requires nested directory symlinks inside each package to resolve inside that package's resolved root.
+- Archive planning groups the same root-level `_iter_files` enumeration used by hashing so hashes and archives always cover the exact same files, and `_directory_fingerprint` includes resolved file paths so retargeting a symlink to different content with identical size and `mtime_ns` invalidates the cached digest.
+
+## 2026-12-01: Every Modal lookup path must tolerate a sibling's in-flight app replacement
+
+- When one component finds the deployed GPU app out of date, it stops the app and redeploys. For the roughly 20 seconds that takes, every lookup against that app raises `NotFoundError ... App '<name>' not found in environment 'main'`. The ordinary and warmup dispatch paths catch that as a missing deployment and join the shared auto-deploy, which waits for one already in flight. The implicit-mapping preflight in `invoke_remote_engine_async` called `_lookup_protocol_current_remote_engine` bare. A concurrently dispatched, implicitly mapped component therefore failed the prompt with a `ModelStager` lookup error, while its siblings waited and succeeded.
+- `_lookup_protocol_current_remote_engine_or_auto_deploy` now owns that recovery: missing deployment plus `auto_deploy` means join `_auto_deploy_modal_app`, and anything else re-raises. New lookup call sites should use it rather than the bare lookup.
+## 2026-12-01: Empty lists need scheduler list counts at proxy boundaries
+
+- ComfyUI delivers a linked empty list to an `INPUT_IS_LIST` node as `[]`. The proxy kept the empty value but only recorded counts above one. The cloud therefore treated the serialized empty list as a single constant and passed `[[]]` to the consumer.
+- The proxy now records zero as well as multi-item counts. The cloud uses a scheduler list marker for zero and preserves singleton unwrapping. The differential test `test_empty_boundary_list` checks the plain and rewritten workflows against the same nonempty downstream output.
+
+## 2026-12-01: CI must not depend on the developer's ComfyUI checkout
+
+- The test harness and `cloud_comfy_bootstrap._LOCAL_COMFYUI_ROOT` both fall back to `~/git/ComfyUI`. A local run with `COMFYUI_ROOT` set to another checkout still imported `comfy_api` from `~/git/ComfyUI`. A faithful CI rehearsal therefore needs `HOME` pointed at an empty directory as well as `COMFYUI_ROOT`. Run that way against a clean ComfyUI `v0.46.0` clone, the suite passed unchanged.
+- On Linux, an unconstrained `torch` resolves to the multi-gigabyte CUDA build. The CI job installs with `uv pip install --torch-backend cpu -r pyproject.toml --extra remote --group test`, which resolves `torch==…+cpu`. `uv.lock` and `.python-version` are excluded by the allowlist `.gitignore`, so CI pins Python 3.14 explicitly.
+- Importing `comfy.model_management` chooses a device at import time. ComfyUI enters CPU mode only through `args.cpu`, and it parses no CLI arguments under a test harness, so on a Linux runner with CPU-only torch it calls `torch.cuda.current_device()` and fails. macOS takes the MPS branch and never shows this. The harness sets `comfy.cli_args.args.cpu = True` when no accelerator is present (`COMFY_MODAL_TEST_FORCE_CPU=1` forces it for rehearsal).
+- That switch must run when the fixtures add ComfyUI to `sys.path`, not when `conftest.py` is imported. Pytest imports the repo-root `__init__.py` while setting up the package node, and that file only falls back to its import-safe stub when `comfy_api` is not importable yet.
+- The allowlist `.gitignore` defines the Comfy registry pack, so workflow files are force-added (`git add -f`), like `publish_action.yml`, rather than allowlisted into the published node.
+
+## 2026-12-01: Derived mapped payloads must keep list counts for whole-list inputs
+
+- `comfy_list_input_counts` (from the `INPUT_IS_LIST` proxy) is what lets the cloud deliver a multi-item boundary input as a real ComfyUI list rather than one constant. Static, mapped-phase, lane-seed, and per-item payloads are built from the component payload. Phase payloads are built fresh and never carried the counts, and the item and static deep copies deliberately dropped them.
+- In a hybrid implicitly mapped component, an input that is not one of the split inputs reaches every phase whole. A 4-item text list reaching `CLIPTextEncode` in the static phase therefore arrived as one constant list and failed with `'list' object has no attribute 'startswith'`.
+- `carry_comfy_list_input_counts` now copies the counts into every derived payload, keeping only inputs that payload actually receives and excluding inputs split per item (implicit `split_inputs` and explicit Modal Map Inputs). Split inputs arrive one item at a time and must not be expanded again.
+- Filtering by "inputs this payload receives" must not apply to the intermediate implicit hybrid payload. A static-only input, such as the 4-text list feeding `CLIPTextEncode`, is declared in `static_phase.boundary_inputs`, not in the component's top-level `boundary_inputs`. Filtering the hybrid copy by top-level inputs silently dropped its count, so the same failure returned in the lane-seed static phase. The hybrid copy now excludes only split inputs (`restrict_to_received=False`), and each phase payload applies the receive filter against its own boundary inputs. Tests for derived payloads must build them through the same intermediate steps as production, not from a hand-made source payload.
+
+## 2026-12-01: A mapped item can return several results for one non-list output
+
+- Inside an implicitly mapped component, a node can receive ComfyUI lists (for example 16 prompts per mapped image), so ComfyUI runs it once per list entry. The cloud then collapses that output slot to a Python list of results even though the node's output is not declared `is_list`. The host joined per-item IMAGE values with `torch.cat` only when every value was a tensor, and otherwise kept the item values as a list. That produced `[[img, ...], [img, ...]]`, and a local `SaveImageTextDataSetToFolder` failed with `Expected torch.Tensor, got <class 'list'>`. The sibling STRING output was declared `is_list` and was flattened, so the two lists also stopped lining up.
+- For types whose single value is never a Python list (IMAGE, LATENT, MASK, STRING, INT, ...), a list-valued per-item output can only mean several results. `join_mapped_values` now flattens those in item order, rather than concatenating, because sizes may differ and each result is its own ComfyUI list entry. CONDITIONING and untyped outputs keep their item boundaries because one value of those types can legitimately be a list.
+
+## 2026-12-01: Cross-container bridges for custom runtime objects need a producer-local rebuild
+
+- A mapped component's lanes can land on different Modal containers. A lane on a container that never ran the producer cannot use the live session value and must recover the bridge from its durable record. Only fixed lists of types had a cheap recovery: serializable values (`IMAGE`, `LATENT`, …) are stored, and `CLIP`/`MODEL`/`NOISE`/`SAMPLER`/`VAE` get a plan that re-runs just the producing node's closure. A custom-node object such as NudeNet's loaded ONNX model fell through to replaying the entire producer component.
+- That replay was then refused by the sampler guard, but the guard matched by name: `KSamplerSelect`, which only builds a sampler object, sat elsewhere in the producer component and contains "sampler". The workflow failed with "Remote session bridge replay would rerun a sampler component" even though no denoising would have been repeated.
+- Any output type the transport cannot serialize now gets the producer-closure rehydration plan, which still refuses a closure containing real sampling. Sampling is now judged by whether a sampler-named registered class outputs `LATENT`, read from the already-loaded `nodes` module. An unregistered class falls back to the conservative name match. Single-node plans carry the Synchronize Folder manifest so a loader can find its files on whichever worker rebuilds it.
+
+## 2026-12-01: Some custom nodes bypass `folder_paths`, so prompt-driven sync cannot find their models
+
+- NudeNet's loader registers a `Nudenet` folder but then opens `os.path.join(models_dir/Nudenet, model)` directly, and `.onnx` is not one of the prompt-sync model extensions. The remote worker therefore failed with `NO_SUCHFILE ... /root/comfyui_src/models/Nudenet/nudenet.onnx`. No rewrite of the prompt's widget value could fix it, because the node never resolves the value through ComfyUI's path lookup.
+- The general fix is declarative: a `Synchronize Folder` configuration names a ComfyUI-relative folder. Each file is uploaded through the ordinary content-addressed `sync_file`, which brings deduplication, the sync index, and R2 along for free. The payload carries a `synchronized_files` manifest of `{relative_path, remote_path}` pairs, and the worker symlinks each stored copy into the same relative path under its ComfyUI root before execution.
+- The manifest has to reach every executable payload variant: ordinary, split-phase, mapped-phase (`_shared_subgraph_payload_fields` on both host and cloud), and warmup payloads. Its remote paths must also join `_payload_volume_paths`, so that the existing Modal Volume reload and committed read-through logic covers freshly uploaded folder files exactly as it covers prompt assets.
+- The worker-side root lookup falls back to the local ComfyUI checkout, so materialization must only create or refresh symlinks and never replace a regular file.
+
+## 2026-12-01: Multi-item list boundary inputs must reach remote nodes as ComfyUI lists
+
+- The host proxy is an `INPUT_IS_LIST` node, so it sees every boundary input as a list of scheduler items. It unwraps one-item lists but forwards an N-item list as a plain Python list. The cloud then injected that list as a prompt constant, and ComfyUI's `execution.get_input_data` wraps every constant as `[value]`. A remote `INPUT_IS_LIST` node such as `SaveImageTextDataSetToFolder` therefore received `images=[[img0, img1, ...]]` and failed with `Expected torch.Tensor, got <class 'list'>`. Non-list nodes were also run once with the whole list instead of once per item.
+- The proxy now records `comfy_list_input_counts` (`{proxy_input_name: N}`) in the payload. The cloud injects a matching value as a `ComfyListInput` marker, and a wrapper around `execution.get_input_data` hands its items to the node as a real scheduler list, exactly as if an upstream node had a list output. The wrapper swaps the marker for a placeholder before calling ComfyUI so a two-item `[str, int]` list is never mistaken for a link.
+- Only the proxy can tell "N items" from "one value that is itself a list" (for example CONDITIONING), so the record is explicit rather than inferred from the value's type. Per-item and static mapped payloads drop it because they no longer carry the whole list. Phase payloads never copy it.
+
+## 2026-12-01: `None` must not double as the cache-key "unhashable" marker
+
+- The persisted node-output cache canonicalizer returned `None` both for a literal `None` and to mean "this fragment cannot be persisted". A transportable boundary input (MASK, IMAGE, LATENT, ...) fed through a session-bridge ref carries `{"source_signature": None, "remote_session_refs": ...}`, so every such signature, and every downstream node whose ancestry included it (KSampler, VAEDecode, ...), was silently classified `key-unhashable` and never written or restored. One production log showed all 52,556 unhashable events coming from that single `source_signature` field.
+- Use a dedicated sentinel object for "unhashable" and let `None` canonicalize to JSON `null`. Persisted key bytes for previously hashable signatures are unchanged, so existing Modal Dict entries remain valid.
+- When diagnosing "same workflow re-executes remotely", grep the container logs for `Node output cache (lookup|write)` and tally `result=`/`reason=`; the leaf `canonicalization ... reason=` line names the exact offending field.
+
 ## 2026-11-23: Custom-node dependency installation on Modal
 
 - `git+https` requirements need the system Git executable in the worker image; installing GitPython does not provide it.
@@ -1055,8 +1116,13 @@ The README screenshot was taken from a throwaway ComfyUI (current upstream check
 - `_registered_remote_execution` now checks the flag before the request does anything and raises `RemoteExecutionCancelledBeforeStart`. Its message contains "interrupt", so `_remote_failure_disposition` treats it as EXPECTED and the container stays up for the next queued input. `_observe_remote_workflow_for_llm_mode` now runs after that check, so a skipped request does not count as the container's first workflow.
 - To tell "waiting for a GPU" apart from other stalls, use `modal app logs <app-id> --since <time> --timestamps --show-container-id`. Modal logs "waiting to be scheduled on a GPU_<type> worker" when it is out of capacity.
 
-## Symlinked package manifests reused an empty directory hash (2026-11-28)
-- Walking the custom-node root without following directory links found zero files in a symlink-only staging directory, while per-package archive walks followed the links. The manifest cache therefore reused SHA256(empty) even when package contents changed.
-- Directory traversal now preserves logical alias paths and tracks resolved ancestors per branch to stop cycles without dropping sibling aliases. Archive planning groups the same root-level enumeration used by hashing, so back-links to the staging root cannot introduce extra archived files.
-- Directory metadata fingerprints include resolved file paths so retargeting to a different file with identical size and modification time still invalidates the cached directory digest. The content digest remains based on logical paths and bytes.
-- Regression tests cover archive/hash agreement, persistent manifest invalidation after edits/additions/retargeting, ignored files, aliases, and ancestor cycles.
+## Remake source videos were split into one remote job per frame (2026-11-28)
+- `RemakeConditioning.source` is typed IMAGE but represents a complete temporal sequence. The node slices the sequence to its requested frame count, checks that count, and encodes it as video conditioning.
+- The remote boundary's implicit IMAGE mapping treated a 240-frame clip as 240 independent jobs because only `CreateVideo.images` was recognized as an aggregate consumer.
+- Extend the existing socket-specific preservation set to `RemakeConditioning.source`. Keep ordinary IMAGE batching and other Remake sockets unchanged.
+- The shared 240-frame regression passes for CreateVideo and fails for Remake before the fix; both must remain unsplit afterward.
+
+### PR review: preserve clip tensors, not lists of clips (2026-11-28)
+- The preservation guard also bypassed list-level mapping, so an ordered phase could pass a list of complete video tensors into a node expecting one video. This affected both aggregate consumers.
+- After normalizing singleton bridge wrappers and expanding multi-item bridge refs, apply preservation only to non-list values. Ordinary lists and MappedOutputValue (a list subclass) keep the existing one-job-per-item behavior; each tensor item remains a complete clip.
+- Twelve regression cases reproduce this for CreateVideo and Remake across tensor lists, mapped tensor lists, direct/wrapped per-item refs, and direct/wrapped multi-item refs. The original single-clip 240-frame tests still verify that individual clips are never split per frame.

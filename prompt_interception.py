@@ -74,6 +74,13 @@ if __package__:
     )
     from .session_state import RemoteSessionHandle
     from .settings import ModalSyncSettings, get_settings
+    from .synchronized_folders import (
+        SynchronizedFile,
+        local_comfyui_root,
+        sync_synchronized_folders,
+        synchronized_files_payload,
+        uploaded_synchronized_paths,
+    )
     from .sync_engine import (
         ModalAssetSyncEngine,
         SyncCancelledError,
@@ -140,6 +147,13 @@ else:  # pragma: no cover - flat import inside the Modal container.
     )
     from session_state import RemoteSessionHandle
     from settings import ModalSyncSettings, get_settings
+    from synchronized_folders import (
+        SynchronizedFile,
+        local_comfyui_root,
+        sync_synchronized_folders,
+        synchronized_files_payload,
+        uploaded_synchronized_paths,
+    )
     from sync_engine import (
         ModalAssetSyncEngine,
         SyncCancelledError,
@@ -201,6 +215,8 @@ def _prepare_environment_assets(
     completion_message: str,
     status_callback: SetupStatusCallback | None,
     environment_status_callback: EnvironmentSetupStatusCallback | None,
+    synchronized_folders: Sequence[str] = (),
+    comfyui_root: Path | None = None,
 ) -> _EnvironmentAssetPreparationResult:
     """Prepare one environment's custom nodes and prompt assets in order."""
     started_at = time.perf_counter()
@@ -225,6 +241,12 @@ def _prepare_environment_assets(
             if sync_custom_nodes
             else None
         )
+        synchronized_files = _sync_environment_folders(
+            sync_engine=sync_engine,
+            synchronized_folders=synchronized_folders,
+            comfyui_root=comfyui_root,
+            status_callback=environment_callback,
+        )
         component_prompts, assets_by_component_id = (
             _sync_environment_prompt_assets(
                 components=components,
@@ -247,7 +269,31 @@ def _prepare_environment_assets(
         custom_nodes_bundle=custom_nodes_bundle,
         component_prompts=component_prompts,
         assets_by_component_id=assets_by_component_id,
+        synchronized_files=synchronized_files,
     )
+
+
+def _sync_environment_folders(
+    *,
+    sync_engine: ModalAssetSyncEngine,
+    synchronized_folders: Sequence[str],
+    comfyui_root: Path | None,
+    status_callback: SetupStatusCallback | None,
+) -> tuple[SynchronizedFile, ...]:
+    """Upload every file beneath the workflow's Synchronize Folder declarations."""
+    if not synchronized_folders:
+        return ()
+    if status_callback is not None:
+        status_callback("Synchronizing folders", None, None)
+    try:
+        return sync_synchronized_folders(
+            sync_engine,
+            comfyui_root=local_comfyui_root(comfyui_root),
+            folder_paths=synchronized_folders,
+            status_callback=status_callback,
+        )
+    except FileNotFoundError as exc:
+        raise ModalPromptValidationError(str(exc)) from exc
 
 
 def _sync_environment_prompt_assets(
@@ -288,6 +334,8 @@ def _prepare_remote_environment_assets(
     sync_custom_nodes: bool,
     status_callback: SetupStatusCallback | None,
     environment_status_callback: EnvironmentSetupStatusCallback | None,
+    synchronized_folders: Sequence[str] = (),
+    comfyui_root: Path | None = None,
 ) -> dict[str, _EnvironmentAssetPreparationResult]:
     """Prepare distinct remote environments concurrently in a bounded pool."""
     components_by_environment: dict[str, list[RemoteComponentPlan]] = {
@@ -329,6 +377,8 @@ def _prepare_remote_environment_assets(
                 ),
                 status_callback=status_callback,
                 environment_status_callback=environment_status_callback,
+                synchronized_folders=synchronized_folders,
+                comfyui_root=comfyui_root,
             )
             for environment_id in environment_ids
         }
@@ -374,6 +424,9 @@ class _PromptRewriteState:
     synced_assets_by_component: dict[str, list[SyncedAsset]] = field(
         default_factory=dict
     )
+    synchronized_files_by_environment: dict[
+        str, tuple[SynchronizedFile, ...]
+    ] = field(default_factory=dict)
     mapped_proxy_component_ids: set[str] = field(default_factory=set)
 
 
@@ -671,6 +724,12 @@ def _record_environment_preparations(
             "Skipping custom_nodes bundle sync because sync is disabled for execution_mode=%s.",
             state.settings.execution_mode,
         )
+    state.synchronized_files_by_environment = {
+        environment_id: preparation.synchronized_files
+        for environment_id, preparation in preparations.items()
+    }
+    for synchronized_files in state.synchronized_files_by_environment.values():
+        state.summary.synced_assets.extend(item.asset for item in synchronized_files)
     for component in state.components:
         component_id = component.representative_node_id
         assignment = state.assignments[component_id]
@@ -683,6 +742,16 @@ def _record_environment_preparations(
         state.summary.synced_assets.extend(assets)
     state.summary.synced_assets = _deduplicate_synced_assets(
         state.summary.synced_assets
+    )
+
+
+def _workflow_synchronized_folders(state: _PromptRewriteState) -> tuple[str, ...]:
+    """Return the ComfyUI-relative folders declared by Synchronize Folder nodes."""
+    if state.execution_plan is None or state.execution_plan.configuration_set is None:
+        return ()
+    return tuple(
+        folder.folder_path
+        for folder in state.execution_plan.configuration_set.synchronized_folders
     )
 
 
@@ -704,6 +773,8 @@ def _prepare_rewrite_assets(
             sync_custom_nodes=state.settings.sync_custom_nodes,
             status_callback=status_callback,
             environment_status_callback=environment_status_callback,
+            synchronized_folders=_workflow_synchronized_folders(state),
+            comfyui_root=state.settings.comfyui_root,
         )
     except R2CacheError as exc:
         raise ModalPromptValidationError(str(exc)) from exc
@@ -732,6 +803,12 @@ def _resolve_modal_volume_reload(state: _PromptRewriteState) -> None:
         bundle is not None and bundle.uploaded
         for environment_id, bundle in (
             state.summary.custom_nodes_bundles_by_environment.items()
+        )
+        if environment_id in modal_environment_ids
+    ) or any(
+        uploaded_synchronized_paths(synchronized_files)
+        for environment_id, synchronized_files in (
+            state.synchronized_files_by_environment.items()
         )
         if environment_id in modal_environment_ids
     )
@@ -763,10 +840,18 @@ def _build_stamped_component_payload(
     custom_nodes_bundle = state.summary.custom_nodes_bundles_by_environment.get(
         assignment.environment_id
     )
-    uploaded_paths = _component_uploaded_volume_paths(
-        component_prompt=state.synced_component_prompts[component_id],
-        synced_assets=state.synced_assets_by_component[component_id],
-        custom_nodes_bundle=custom_nodes_bundle,
+    synchronized_files = state.synchronized_files_by_environment.get(
+        assignment.environment_id, ()
+    )
+    uploaded_paths = sorted(
+        set(
+            _component_uploaded_volume_paths(
+                component_prompt=state.synced_component_prompts[component_id],
+                synced_assets=state.synced_assets_by_component[component_id],
+                custom_nodes_bundle=custom_nodes_bundle,
+            )
+        )
+        | set(uploaded_synchronized_paths(synchronized_files))
     )
     payload = _build_component_payload(
         component=component,
@@ -783,6 +868,7 @@ def _build_stamped_component_payload(
         terminate_container_on_error=state.settings.terminate_container_on_error,
         nodes_module=state.nodes_module,
         remote_session=state.remote_sessions.get(component_id),
+        synchronized_files=synchronized_files_payload(synchronized_files),
     )
     _attach_resolved_llm_profiles(
         payload, state.execution_plan.resolved_llm_profiles, state.settings

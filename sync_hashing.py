@@ -26,6 +26,11 @@ _SKIP_DIRS = {
 _SKIP_FILE_SUFFIXES = {".log", ".pyc", ".pyd", ".pyo", ".so", ".swp", ".tmp"}
 
 
+def _is_within_directory(candidate: Path, boundary: Path) -> bool:
+    """Return whether a resolved path lies at or beneath a resolved directory."""
+    return candidate.is_relative_to(boundary)
+
+
 @dataclass
 class SyncHasher:
     """Own persistent content hashes and cooperative cancellation checks."""
@@ -179,22 +184,63 @@ class SyncHasher:
         cache_path.write_text(json.dumps(self._hash_cache, sort_keys=True), encoding="utf-8")
         self._hash_cache_dirty = False
 
-    def _iter_files(self, path: Path) -> list[Path]:
-        """List logical file paths, following directory links but never ancestor cycles."""
+    def _iter_package_files(
+        self,
+        package_dir: Path,
+        package_boundary: Path,
+        ancestors: frozenset[Path],
+    ) -> list[Path]:
+        """List logical file paths inside one package without escaping its resolved root."""
         files: list[Path] = []
-        pending: list[tuple[Path, frozenset[Path]]] = [(path, frozenset())]
+        pending: list[tuple[Path, frozenset[Path]]] = [(package_dir, ancestors)]
         while pending:
             self._raise_if_cancelled()
-            directory, ancestors = pending.pop()
-            resolved = directory.resolve()
-            if resolved in ancestors:
-                logger.debug("Skipping cyclic directory link at %s", directory)
-                continue
-            lineage = ancestors | {resolved}
+            directory, lineage = pending.pop()
+            subdirectories: list[tuple[Path, frozenset[Path]]] = []
             for child in sorted(directory.iterdir(), key=lambda item: item.name):
                 if child.is_dir():
-                    if child.name not in _SKIP_DIRS:
-                        pending.append((child, lineage))
+                    if child.name in _SKIP_DIRS:
+                        continue
+                    resolved_child = child.resolve()
+                    if resolved_child in lineage:
+                        logger.debug("Skipping cyclic directory link at %s.", child)
+                        continue
+                    if child.is_symlink() and not _is_within_directory(
+                        resolved_child, package_boundary
+                    ):
+                        logger.warning(
+                            "Skipping nested directory symlink %s resolving outside package root %s.",
+                            child,
+                            package_boundary,
+                        )
+                        continue
+                    subdirectories.append((child, lineage | {resolved_child}))
                 elif child.is_file() and child.suffix.lower() not in _SKIP_FILE_SUFFIXES:
                     files.append(child)
+            pending.extend(reversed(subdirectories))
         return files
+
+    def _iter_files(self, path: Path) -> list[Path]:
+        """List logical file paths, following top-level package links while containing nested links."""
+        files: list[Path] = []
+        resolved_root = path.resolve()
+        for child in sorted(path.iterdir(), key=lambda item: item.name):
+            self._raise_if_cancelled()
+            if child.is_dir():
+                if child.name in _SKIP_DIRS:
+                    continue
+                resolved_child = child.resolve()
+                if resolved_root.is_relative_to(resolved_child):
+                    logger.debug("Skipping ancestor directory link at %s.", child)
+                    continue
+                files.extend(
+                    self._iter_package_files(
+                        child,
+                        package_boundary=resolved_child,
+                        ancestors=frozenset({resolved_root, resolved_child}),
+                    )
+                )
+            elif child.is_file() and child.suffix.lower() not in _SKIP_FILE_SUFFIXES:
+                files.append(child)
+        return files
+

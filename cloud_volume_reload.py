@@ -28,6 +28,7 @@ try:
     from .cloud_session_bridge import (
         clear_warm_caches as clear_cloud_session_bridge_warm_caches,
     )
+    from .cloud_synchronized_files import payload_synchronized_remote_paths
     from .settings import get_settings
 except ImportError:  # pragma: no cover - flat Modal-container import.
     from cloud_comfy_bootstrap import (
@@ -43,6 +44,7 @@ except ImportError:  # pragma: no cover - flat Modal-container import.
     from cloud_session_bridge import (
         clear_warm_caches as clear_cloud_session_bridge_warm_caches,
     )
+    from cloud_synchronized_files import payload_synchronized_remote_paths
     from settings import get_settings
 
 logger = logging.getLogger(__name__)
@@ -203,12 +205,15 @@ def _payload_volume_paths(payload: dict[str, Any]) -> set[Path]:
     referenced_paths: set[Path] = set()
 
     custom_nodes_bundle = payload.get("custom_nodes_bundle")
-    if isinstance(custom_nodes_bundle, str):
-        bundle_path = Path(_materialize_remote_asset_path(custom_nodes_bundle))
-        if bundle_path.is_absolute() and bundle_path.resolve().is_relative_to(
+    for stored_path in [
+        *([custom_nodes_bundle] if isinstance(custom_nodes_bundle, str) else []),
+        *payload_synchronized_remote_paths(payload),
+    ]:
+        materialized_path = Path(_materialize_remote_asset_path(stored_path))
+        if materialized_path.is_absolute() and materialized_path.resolve().is_relative_to(
             remote_storage_root
         ):
-            referenced_paths.add(bundle_path)
+            referenced_paths.add(materialized_path)
 
     prompt = payload.get("subgraph_prompt", {})
     if not isinstance(prompt, dict):
