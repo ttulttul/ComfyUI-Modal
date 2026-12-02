@@ -173,8 +173,9 @@ def test_endpoint_chat_node_is_not_offered_nested_modal_execution() -> None:
     assert '"SshRemoteConfiguration"' in source
     assert '"R2StorageBackingConfiguration"' in source
     assert '"RemoteExecutionConfigurator"' in source
-    assert "!LOCAL_MODAL_NODE_IDS.has(String(node.comfyClass))" in source
-    assert "!LOCAL_MODAL_NODE_IDS.has(String(nodeData.name))" in source
+    assert "!LOCAL_MODAL_NODE_IDS.has(name)" in source
+    assert "return isEligibleClassType(node?.comfyClass);" in source
+    assert "return isEligibleClassType(nodeData?.name);" in source
 
 
 def test_empty_modal_status_events_do_not_show_global_pill() -> None:

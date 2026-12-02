@@ -310,6 +310,10 @@ Build the workflow normally — Modal-Sync does not replace standard nodes; it a
 
 The toggle stores `properties.is_modal_remote = true` in workflow metadata; the graph itself is only rewritten when the prompt is queued.
 
+Turning on a subgraph node's own `Run Remotely` toggle immediately turns it on for every eligible node inside that subgraph, including nested subgraphs. Afterwards you can turn individual inner nodes back off. Turning the subgraph's toggle off leaves the inner toggles as they are.
+
+Preview-only nodes always run locally and have no `Run Remotely` toggle: `Remote Progressive Preview`, `Preview Image`, `Preview Mask`, `Preview Audio`, `Preview as Text`, and the 3D, splat and point-cloud previews. They stay local even inside a remote-toggled subgraph, and a stale `is_modal_remote` flag saved on one of them is ignored.
+
 The node context menu includes a `Modal` submenu for bulk operations: a `GPU` submenu for the workflow's Modal GPU target, `Enable on Upstream Nodes` (which asks the backend which upstream nodes must join the remote region to keep the boundary transportable), and `Enable`/`Disable All Nodes`.
 
 ### Canvas State
