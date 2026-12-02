@@ -6,7 +6,6 @@ from dataclasses import dataclass, field
 import hashlib
 import json
 import logging
-import os
 from pathlib import Path
 import time
 from typing import Any
@@ -25,6 +24,11 @@ _SKIP_DIRS = {
     ".tox", ".venv", "__pycache__", "venv",
 }
 _SKIP_FILE_SUFFIXES = {".log", ".pyc", ".pyd", ".pyo", ".so", ".swp", ".tmp"}
+
+
+def _is_within_directory(candidate: Path, boundary: Path) -> bool:
+    """Return whether a resolved path lies at or beneath a resolved directory."""
+    return candidate.is_relative_to(boundary)
 
 
 @dataclass
@@ -134,6 +138,8 @@ class SyncHasher:
         digest = hashlib.sha256()
         for child in files:
             stat_result = child.stat()
+            digest.update(str(child.resolve()).encode("utf-8"))
+            digest.update(b"\0")
             digest.update(child.relative_to(root).as_posix().encode("utf-8"))
             digest.update(b"\0")
             digest.update(str(stat_result.st_size).encode("ascii"))
@@ -178,15 +184,63 @@ class SyncHasher:
         cache_path.write_text(json.dumps(self._hash_cache, sort_keys=True), encoding="utf-8")
         self._hash_cache_dirty = False
 
-    def _iter_files(self, path: Path) -> list[Path]:
-        """Yield files from a directory tree while skipping cache folders."""
+    def _iter_package_files(
+        self,
+        package_dir: Path,
+        package_boundary: Path,
+        ancestors: frozenset[Path],
+    ) -> list[Path]:
+        """List logical file paths inside one package without escaping its resolved root."""
         files: list[Path] = []
-        for root, dirnames, filenames in os.walk(path):
-            dirnames[:] = [name for name in dirnames if name not in _SKIP_DIRS]
-            for filename in filenames:
-                child = Path(root) / filename
-                if child.suffix.lower() in _SKIP_FILE_SUFFIXES:
+        pending: list[tuple[Path, frozenset[Path]]] = [(package_dir, ancestors)]
+        while pending:
+            self._raise_if_cancelled()
+            directory, lineage = pending.pop()
+            subdirectories: list[tuple[Path, frozenset[Path]]] = []
+            for child in sorted(directory.iterdir(), key=lambda item: item.name):
+                if child.is_dir():
+                    if child.name in _SKIP_DIRS:
+                        continue
+                    resolved_child = child.resolve()
+                    if resolved_child in lineage:
+                        logger.debug("Skipping cyclic directory link at %s.", child)
+                        continue
+                    if child.is_symlink() and not _is_within_directory(
+                        resolved_child, package_boundary
+                    ):
+                        logger.warning(
+                            "Skipping nested directory symlink %s resolving outside package root %s.",
+                            child,
+                            package_boundary,
+                        )
+                        continue
+                    subdirectories.append((child, lineage | {resolved_child}))
+                elif child.is_file() and child.suffix.lower() not in _SKIP_FILE_SUFFIXES:
+                    files.append(child)
+            pending.extend(reversed(subdirectories))
+        return files
+
+    def _iter_files(self, path: Path) -> list[Path]:
+        """List logical file paths, following top-level package links while containing nested links."""
+        files: list[Path] = []
+        resolved_root = path.resolve()
+        for child in sorted(path.iterdir(), key=lambda item: item.name):
+            self._raise_if_cancelled()
+            if child.is_dir():
+                if child.name in _SKIP_DIRS:
                     continue
+                resolved_child = child.resolve()
+                if resolved_root.is_relative_to(resolved_child):
+                    logger.debug("Skipping ancestor directory link at %s.", child)
+                    continue
+                files.extend(
+                    self._iter_package_files(
+                        child,
+                        package_boundary=resolved_child,
+                        ancestors=frozenset({resolved_root, resolved_child}),
+                    )
+                )
+            elif child.is_file() and child.suffix.lower() not in _SKIP_FILE_SUFFIXES:
                 files.append(child)
         return files
 
