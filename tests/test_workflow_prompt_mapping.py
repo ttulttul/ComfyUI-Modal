@@ -372,3 +372,54 @@ def test_workflow_ssh_metadata_preserves_probed_gpu_capabilities(
     assert queued_host.health is environment_module.EnvironmentHealth.UNKNOWN
     assert queued_host.last_error is None
 
+
+
+def test_requested_remote_node_ids_keeps_preview_nodes_inside_remote_subgraph_local(
+    api_intercept_module: Any,
+    remote_graph_analysis_module: Any,
+    settings_module: Any,
+) -> None:
+    """Preview-only nodes stay local even when their remote-toggled subgraph is expanded."""
+    settings = settings_module.ModalSyncSettings(
+        app_name="app",
+        auto_deploy=True,
+        allow_ephemeral_fallback=False,
+        enable_memory_snapshot=True,
+        enable_gpu_memory_snapshot=False,
+        execution_mode="local",
+        sync_custom_nodes=False,
+        volume_name="volume",
+        route_path="/modal/queue_prompt",
+        marker_property="is_modal_remote",
+        local_storage_root=Path("/tmp/storage"),
+        remote_storage_root="/storage",
+        custom_nodes_archive_name="custom_nodes_bundle.zip",
+        comfyui_root=None,
+        custom_nodes_dir=Path("/tmp/custom_nodes"),
+    )
+    workflow = {
+        "nodes": [
+            {
+                "id": 695,
+                "properties": {"is_modal_remote": True},
+                "subgraph": {
+                    "nodes": [
+                        {"id": 686, "properties": {"is_modal_remote": True}},
+                        {"id": 687, "properties": {"is_modal_remote": False}},
+                        {"id": 688, "properties": {"is_modal_remote": True}},
+                    ]
+                },
+            }
+        ]
+    }
+    prompt = {
+        "695:686": {"class_type": "KSampler", "inputs": {}},
+        "695:687": {"class_type": "RemoteProgressivePreview", "inputs": {}},
+        "695:688": {"class_type": "PreviewImage", "inputs": {}},
+    }
+
+    assert remote_graph_analysis_module.requested_remote_node_ids(
+        prompt=prompt,
+        workflow=workflow,
+        settings=settings,
+    ) == {"695:686"}

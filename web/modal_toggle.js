@@ -34,6 +34,20 @@ const LOCAL_MODAL_NODE_IDS = new Set([
   "SynchronizeFolderConfiguration",
   "RemoteExecutionConfigurator",
 ]);
+// Preview-only nodes always run locally, so they never get a remote toggle.
+// Keep in sync with LOCAL_ONLY_PREVIEW_NODE_IDS in progressive_preview.py.
+const LOCAL_ONLY_PREVIEW_NODE_IDS = new Set([
+  "RemoteProgressivePreview",
+  "PreviewAny",
+  "PreviewImage",
+  "MaskPreview",
+  "PreviewAudio",
+  "Preview3D",
+  "Preview3DAnimation",
+  "Preview3DAdvanced",
+  "PreviewGaussianSplat",
+  "PreviewPointCloud",
+]);
 const WORKFLOW_MODAL_CONFIG_KEY = "comfy_modal";
 const WORKFLOW_MODAL_GPU_KEY = "gpu";
 const WORKFLOW_REMOTE_CONFIG_KEY = "remote_execution";
@@ -179,16 +193,36 @@ let modalHourlyBillingStatus = null;
 let modalHourlyBillingError = null;
 
 /**
+ * Return whether a node class may ever expose the remote toggle.
+ * @param {string | undefined} classType
+ * @returns {boolean}
+ */
+function isEligibleClassType(classType) {
+  const name = String(classType ?? "");
+  return (
+    Boolean(name) &&
+    !name.startsWith(INTERNAL_NODE_PREFIX) &&
+    !LOCAL_MODAL_NODE_IDS.has(name) &&
+    !LOCAL_ONLY_PREVIEW_NODE_IDS.has(name)
+  );
+}
+
+/**
+ * Return whether a node is a preview-only node that must always run locally.
+ * @param {LGraphNode} node
+ * @returns {boolean}
+ */
+function isLocalOnlyPreviewNode(node) {
+  return LOCAL_ONLY_PREVIEW_NODE_IDS.has(String(node?.comfyClass ?? node?.type ?? ""));
+}
+
+/**
  * Return whether a node should show the Modal toggle.
  * @param {LGraphNode} node
  * @returns {boolean}
  */
 function isEligibleNode(node) {
-  return (
-    Boolean(node?.comfyClass) &&
-    !String(node.comfyClass).startsWith(INTERNAL_NODE_PREFIX) &&
-    !LOCAL_MODAL_NODE_IDS.has(String(node.comfyClass))
-  );
+  return isEligibleClassType(node?.comfyClass);
 }
 
 /**
@@ -5429,11 +5463,7 @@ async function analyzeAndSetUpstreamRemoteNodes(node, value) {
  * @returns {boolean}
  */
 function isEligibleNodeDef(nodeData) {
-  return (
-    Boolean(nodeData?.name) &&
-    !String(nodeData.name).startsWith(INTERNAL_NODE_PREFIX) &&
-    !LOCAL_MODAL_NODE_IDS.has(String(nodeData.name))
-  );
+  return isEligibleClassType(nodeData?.name);
 }
 
 /**
@@ -5614,15 +5644,47 @@ function installModalContextMenu(nodeType, nodeData) {
  * @param {boolean} value
  */
 function setRemoteFlag(node, value) {
-  node.properties ||= {};
-  const enabled = Boolean(value);
-  node.properties[REMOTE_PROPERTY] = enabled;
-  if (node.__modalToggleWidget) {
-    node.__modalToggleWidget.value = enabled;
+  const enabled = applyRemoteFlag(node, value);
+  if (enabled && node?.subgraph) {
+    enableRemoteOnSubgraphDescendants(node.subgraph);
   }
   rebuildRemoteDescendantIndex();
   clearSandwichedLocalNodeWarnings();
   refreshNodeDecorations();
+}
+
+/**
+ * Store one node's remote flag without redrawing; preview-only nodes always stay local.
+ * @param {LGraphNode} node
+ * @param {boolean} value
+ * @returns {boolean} the flag actually stored
+ */
+function applyRemoteFlag(node, value) {
+  node.properties ||= {};
+  const enabled = Boolean(value) && !isLocalOnlyPreviewNode(node);
+  node.properties[REMOTE_PROPERTY] = enabled;
+  if (node.__modalToggleWidget) {
+    node.__modalToggleWidget.value = enabled;
+  }
+  return enabled;
+}
+
+/**
+ * Turn the remote toggle on for every eligible node inside one subgraph, recursively.
+ * @param {object} subgraph
+ * @param {Set<object>} [visitedGraphs]
+ */
+function enableRemoteOnSubgraphDescendants(subgraph, visitedGraphs = new Set()) {
+  if (!subgraph || visitedGraphs.has(subgraph)) {
+    return;
+  }
+  visitedGraphs.add(subgraph);
+  for (const childNode of subgraph.nodes ?? []) {
+    if (isEligibleNode(childNode)) {
+      applyRemoteFlag(childNode, true);
+    }
+    enableRemoteOnSubgraphDescendants(childNode?.subgraph, visitedGraphs);
+  }
 }
 
 /**
@@ -6643,6 +6705,9 @@ function installNodeDecorationHooks(node) {
  */
 function decorateNode(node) {
   installNodeDecorationHooks(node);
+  if (isLocalOnlyPreviewNode(node) && node.properties?.[REMOTE_PROPERTY]) {
+    node.properties[REMOTE_PROPERTY] = false;
+  }
   if (!isEligibleNode(node) || node.__modalToggleInjected) {
     scheduleRemoteDescendantIndexRebuild();
     return;

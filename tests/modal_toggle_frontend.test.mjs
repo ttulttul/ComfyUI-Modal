@@ -186,6 +186,8 @@ const transformedSource = `${[
   "  setSelectedModalGpu,",
   "  stampModalGpuOnWorkflow,",
   "  installModalContextMenu,",
+  "  isEligibleNodeDef,",
+  "  isLocalOnlyPreviewNode,",
   "  MODAL_GPU_TYPES,",
   "  REMOTE_LOCATION_ICON_SOURCES,",
   "  clearPromptRemoteStates,",
@@ -2215,3 +2217,83 @@ assert.equal(
 modalToggle.registerPromptConfigurator("capacity-poll-prompt", "381");
 assert.equal(modalToggle.remoteManagedCapacityPollDelay(), 5000);
 modalToggle.modalPromptStates.delete("capacity-poll-prompt");
+
+// Preview-only nodes never get a remote toggle and can never be flagged remote.
+for (const previewClass of [
+  "RemoteProgressivePreview",
+  "PreviewAny",
+  "PreviewImage",
+  "MaskPreview",
+  "PreviewAudio",
+  "Preview3D",
+  "Preview3DAdvanced",
+  "PreviewGaussianSplat",
+  "PreviewPointCloud",
+]) {
+  assert.equal(modalToggle.isEligibleNodeDef({ name: previewClass }), false, previewClass);
+  let addedWidgets = 0;
+  const previewNode = {
+    id: `preview-${previewClass}`,
+    comfyClass: previewClass,
+    properties: { is_modal_remote: true },
+    addWidget() {
+      addedWidgets += 1;
+      return {};
+    },
+  };
+  modalToggle.decorateNode(previewNode);
+  assert.equal(addedWidgets, 0, `${previewClass} must not get a remote toggle`);
+  assert.equal(previewNode.properties.is_modal_remote, false, `${previewClass} stale flag is cleared`);
+  modalToggle.setRemoteFlag(previewNode, true);
+  assert.equal(previewNode.properties.is_modal_remote, false, `${previewClass} quietly stays local`);
+}
+assert.equal(modalToggle.isEligibleNodeDef({ name: "KSampler" }), true);
+
+// Enabling a subgraph's own toggle immediately enables every eligible node inside it.
+const leafSampler = {
+  id: "11",
+  comfyClass: "KSampler",
+  properties: { is_modal_remote: false },
+  __modalToggleWidget: { value: false },
+};
+const leafPreview = {
+  id: "12",
+  comfyClass: "RemoteProgressivePreview",
+  properties: {},
+};
+const innerDecoder = {
+  id: "21",
+  comfyClass: "VAEDecode",
+  properties: {},
+  __modalToggleWidget: { value: false },
+};
+const innerSubgraphContainer = {
+  id: "20",
+  comfyClass: "inner-subgraph-uuid",
+  properties: {},
+  __modalToggleWidget: { value: false },
+  subgraph: { nodes: [innerDecoder] },
+};
+const outerSubgraphContainer = {
+  id: "10",
+  comfyClass: "outer-subgraph-uuid",
+  properties: {},
+  __modalToggleWidget: { value: false },
+  subgraph: { nodes: [leafSampler, leafPreview, innerSubgraphContainer] },
+};
+globalThis.__modalAppStub.rootGraph = { nodes: [outerSubgraphContainer] };
+globalThis.__modalAppStub.graph.rootGraph = globalThis.__modalAppStub.rootGraph;
+modalToggle.setRemoteFlag(outerSubgraphContainer, true);
+for (const enabledNode of [outerSubgraphContainer, leafSampler, innerSubgraphContainer, innerDecoder]) {
+  assert.equal(enabledNode.properties.is_modal_remote, true, `node ${enabledNode.id} enabled`);
+  assert.equal(enabledNode.__modalToggleWidget.value, true, `node ${enabledNode.id} widget enabled`);
+}
+assert.equal(leafPreview.properties.is_modal_remote, undefined, "previews inside stay local");
+
+// Turning a child off afterwards is respected; disabling the container leaves children alone.
+modalToggle.setRemoteFlag(leafSampler, false);
+assert.equal(leafSampler.properties.is_modal_remote, false);
+modalToggle.setRemoteFlag(outerSubgraphContainer, false);
+assert.equal(innerDecoder.properties.is_modal_remote, true);
+globalThis.__modalAppStub.rootGraph = null;
+globalThis.__modalAppStub.graph.rootGraph = null;

@@ -24,6 +24,23 @@ PROGRESSIVE_PREVIEW_EVENT = "modal_progressive_preview"
 PROGRESSIVE_PREVIEW_TARGETS_KEY = "progressive_preview_target_node_ids"
 PROGRESSIVE_PREVIEW_UI_KEY = "modal_preview"
 _REGISTRY_ENTRY_LIMIT = 128
+# Preview-only nodes that show results in the local browser. They never run remotely,
+# even when a remote-toggled subgraph contains them. Keep in sync with
+# LOCAL_ONLY_PREVIEW_NODE_IDS in web/modal_toggle.js.
+LOCAL_ONLY_PREVIEW_NODE_IDS = frozenset(
+    {
+        PROGRESSIVE_PREVIEW_NODE_ID,
+        "PreviewAny",
+        "PreviewImage",
+        "MaskPreview",
+        "PreviewAudio",
+        "Preview3D",
+        "Preview3DAnimation",
+        "Preview3DAdvanced",
+        "PreviewGaussianSplat",
+        "PreviewPointCloud",
+    }
+)
 
 PreviewKind = Literal["image", "audio", "text"]
 PreviewValueKind = Literal["image", "mask", "audio", "text"]
