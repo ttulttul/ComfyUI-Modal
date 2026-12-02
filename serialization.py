@@ -7,7 +7,6 @@ import copy
 import io
 import json
 import logging
-import math
 import struct
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -27,12 +26,29 @@ _VIDEO_KIND = "video"
 _NESTED_TENSOR_PAYLOAD_VERSION = 1
 _VIDEO_PAYLOAD_VERSION = 1
 _BATCHABLE_TENSOR_IO_TYPES = frozenset({"IMAGE", "MASK", "NOISE", "SIGMAS"})
+# Types whose single ComfyUI value is never a Python list, so a list-valued
+# per-item output can only mean the node ran several times inside that item.
+_NON_LIST_SINGLE_VALUE_IO_TYPES = frozenset(
+    {
+        "AUDIO",
+        "BOOLEAN",
+        "FLOAT",
+        "IMAGE",
+        "INT",
+        "LATENT",
+        "MASK",
+        "SIGMAS",
+        "STRING",
+        "VIDEO",
+    }
+)
 _BINARY_ENVELOPE_MAGIC = b"CMODALB1"
 _BINARY_ENVELOPE_VERSION = 1
 _BINARY_HEADER_LENGTH_BYTES = 8
 _MAX_BINARY_HEADER_BYTES = 16 * 1024 * 1024
 _SAFETENSORS_HEADER_LENGTH_BYTES = 8
 _SAFETENSORS_HEADER_ALIGNMENT = 8
+_MAX_TENSOR_DIMENSION = (1 << 63) - 1
 _SAFETENSORS_DTYPE_TORCH_NAMES = {
     "F64": "float64",
     "F32": "float32",
@@ -136,6 +152,11 @@ class _BinaryAttachment:
         return sum(chunk.nbytes for chunk in self.chunks)
 
 
+def _is_non_bool_int(value: Any) -> bool:
+    """Return whether a decoded JSON value is an integer rather than a boolean."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 def _safetensors_dtype_names() -> dict[Any, str]:
     """Map every torch dtype available in this runtime to its safetensors name."""
     torch = _import_torch()
@@ -159,12 +180,19 @@ def _safetensors_torch_dtype(safetensors_name: str) -> Any:
 def _host_tensor_byte_view(value: Any) -> memoryview:
     """Return a flat byte view over a contiguous CPU copy of the tensor's storage.
 
-    No bytes are copied for tensors that are already contiguous on the CPU. The
-    view keeps the backing tensor alive until the envelope has been written.
+    No bytes are copied for tensors that are already contiguous on the CPU with
+    unit stride. Empty tensors return an empty view directly, and one-element
+    strided slices are cloned so their last dimension has stride 1 before
+    viewing as ``torch.uint8``.
     """
     torch = _import_torch()
-    host_tensor = value.detach().to("cpu").contiguous()
-    return memoryview(host_tensor.reshape(-1).view(torch.uint8).numpy())
+    host_tensor = value.detach().resolve_conj().resolve_neg().to("cpu").contiguous()
+    if host_tensor.numel() == 0:
+        return memoryview(b"")
+    flat_tensor = host_tensor.reshape(-1)
+    if flat_tensor.stride() != (1,):
+        flat_tensor = flat_tensor.clone(memory_format=torch.contiguous_format)
+    return memoryview(flat_tensor.view(torch.uint8).numpy())
 
 
 def _safetensors_header(value: Any, data_length: int) -> bytes:
@@ -207,43 +235,100 @@ def _parse_safetensors_entry(payload: memoryview) -> tuple[Mapping[str, Any], me
         raise ValueError("Tensor attachment is truncated before its safetensors header.")
     header_length = struct.unpack("<Q", payload[:_SAFETENSORS_HEADER_LENGTH_BYTES])[0]
     data_offset = _SAFETENSORS_HEADER_LENGTH_BYTES + header_length
-    if header_length > _MAX_BINARY_HEADER_BYTES or data_offset > payload.nbytes:
+    if (
+        header_length == 0
+        or header_length > _MAX_BINARY_HEADER_BYTES
+        or data_offset > payload.nbytes
+    ):
         raise ValueError("Tensor attachment has an invalid safetensors header length.")
     try:
-        header = json.loads(bytes(payload[_SAFETENSORS_HEADER_LENGTH_BYTES:data_offset]))
+        header = json.loads(
+            bytes(payload[_SAFETENSORS_HEADER_LENGTH_BYTES:data_offset]).decode("utf-8")
+        )
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError("Tensor attachment safetensors header is invalid JSON.") from exc
-    entry = header.get(_VALUE_KEY) if isinstance(header, Mapping) else None
+    if not isinstance(header, Mapping):
+        raise ValueError("Tensor attachment safetensors header must be a mapping.")
+    unexpected_keys = set(header.keys()) - {_VALUE_KEY, "__metadata__"}
+    if unexpected_keys:
+        raise ValueError(
+            "Tensor attachment contains unexpected safetensors entries: "
+            f"{sorted(unexpected_keys)!r}."
+        )
+    metadata = header.get("__metadata__")
+    if metadata is not None and (
+        not isinstance(metadata, Mapping)
+        or not all(
+            isinstance(key, str) and isinstance(val, str) for key, val in metadata.items()
+        )
+    ):
+        raise ValueError(
+            "Tensor attachment safetensors __metadata__ must map strings to strings."
+        )
+    entry = header.get(_VALUE_KEY)
     if not isinstance(entry, Mapping):
         raise ValueError(f"Tensor attachment is missing its {_VALUE_KEY!r} entry.")
     return entry, payload[data_offset:]
 
 
-def _validated_tensor_layout(entry: Mapping[str, Any], data: memoryview) -> tuple[Any, list[int], memoryview]:
+def _expected_tensor_nbytes(shape: list[int], itemsize: int, max_nbytes: int) -> int:
+    """Return the exact byte length for a shape and element size, failing on overflow."""
+    if 0 in shape:
+        return 0
+    total = itemsize
+    for size in shape:
+        total *= size
+        if total > max_nbytes:
+            raise ValueError(
+                "Tensor attachment data offsets do not match its shape and dtype."
+            )
+    return total
+
+
+def _validated_tensor_layout(
+    entry: Mapping[str, Any],
+    data: memoryview,
+) -> tuple[Any, list[int], memoryview]:
     """Return the dtype, shape, and exact data view described by one safetensors entry."""
-    dtype = _safetensors_torch_dtype(str(entry.get("dtype")))
+    raw_dtype = entry.get("dtype")
+    if not isinstance(raw_dtype, str):
+        raise ValueError(f"Unsupported safetensors dtype {raw_dtype!r}.")
+    dtype = _safetensors_torch_dtype(raw_dtype)
     shape = entry.get("shape")
-    offsets = entry.get("data_offsets")
     if not isinstance(shape, list) or not all(
-        isinstance(size, int) and not isinstance(size, bool) and size >= 0 for size in shape
+        _is_non_bool_int(size) and 0 <= size <= _MAX_TENSOR_DIMENSION for size in shape
     ):
-        raise ValueError("Tensor attachment shape must be a list of non-negative integers.")
-    if not isinstance(offsets, list) or len(offsets) != 2:
+        raise ValueError(
+            "Tensor attachment shape must be a list of non-negative integers."
+        )
+    offsets = entry.get("data_offsets")
+    if (
+        not isinstance(offsets, list)
+        or len(offsets) != 2
+        or not all(_is_non_bool_int(offset) for offset in offsets)
+    ):
         raise ValueError("Tensor attachment data offsets must contain two integers.")
     start, end = offsets
-    expected_length = math.prod(shape) * dtype.itemsize
-    if not (0 <= start <= end <= data.nbytes) or end - start != expected_length:
-        raise ValueError("Tensor attachment data offsets do not match its shape and dtype.")
+    if start != 0 or end != data.nbytes:
+        raise ValueError(
+            "Tensor attachment data offsets must cover the entire data section."
+        )
+    expected_length = _expected_tensor_nbytes(shape, dtype.itemsize, data.nbytes)
+    if end - start != expected_length:
+        raise ValueError(
+            "Tensor attachment data offsets do not match its shape and dtype."
+        )
     return dtype, shape, data[start:end]
 
 
 def _deserialize_tensor_bytes(payload: bytes | bytearray | memoryview) -> Any:
-    """Deserialize direct safetensors bytes into a writable tensor with one copy."""
+    """Deserialize direct safetensors bytes into a writable CPU tensor with one copy."""
     torch = _import_torch()
     entry, data = _parse_safetensors_entry(memoryview(payload).cast("B"))
     dtype, shape, tensor_data = _validated_tensor_layout(entry, data)
     storage = torch.empty(tensor_data.nbytes, dtype=torch.uint8, device="cpu")
-    memoryview(storage.numpy())[:] = tensor_data
+    if tensor_data.nbytes:
+        memoryview(storage.numpy())[:] = tensor_data
     return storage.view(dtype).reshape(shape)
 
 
@@ -487,7 +572,10 @@ def _join_chunks(chunks: Sequence[memoryview | bytes]) -> bytes:
     return buffer.getvalue()
 
 
-def _binary_envelope_chunks(header: bytes, attachments: Iterable[_BinaryAttachment]) -> list[memoryview | bytes]:
+def _binary_envelope_chunks(
+    header: bytes,
+    attachments: Iterable[_BinaryAttachment],
+) -> list[memoryview | bytes]:
     """Return the ordered chunks of one binary transport envelope."""
     chunks: list[memoryview | bytes] = [
         _BINARY_ENVELOPE_MAGIC,
@@ -708,7 +796,9 @@ def serialize_node_inputs(inputs: Mapping[str, Any]) -> bytes:
     return _serialize_transport_payload(dict(inputs), sort_keys=True)
 
 
-def deserialize_node_inputs(payload: bytes | bytearray | memoryview | str | Mapping[str, Any]) -> dict[str, Any]:
+def deserialize_node_inputs(
+    payload: bytes | bytearray | memoryview | str | Mapping[str, Any],
+) -> dict[str, Any]:
     """Deserialize node keyword arguments from transport bytes."""
     if isinstance(payload, Mapping):
         raw_payload = dict(payload)
@@ -729,11 +819,13 @@ def serialize_node_outputs(outputs: Sequence[Any]) -> bytes:
     return _serialize_transport_payload(list(outputs), sort_keys=False)
 
 
-def coerce_serialized_node_outputs(outputs: bytes | bytearray | str | Sequence[Any] | Any) -> bytes:
+def coerce_serialized_node_outputs(
+    outputs: bytes | bytearray | memoryview | str | Sequence[Any] | Any,
+) -> bytes:
     """Normalize raw or pre-serialized node outputs into transport bytes."""
     if isinstance(outputs, bytes):
         return outputs
-    if isinstance(outputs, bytearray):
+    if isinstance(outputs, (bytearray, memoryview)):
         return bytes(outputs)
     if isinstance(outputs, str):
         return outputs.encode("utf-8")
@@ -742,9 +834,13 @@ def coerce_serialized_node_outputs(outputs: bytes | bytearray | str | Sequence[A
     return serialize_node_outputs((outputs,))
 
 
-def deserialize_node_outputs(payload: bytes | bytearray | str | Sequence[Any]) -> tuple[Any, ...]:
+def deserialize_node_outputs(
+    payload: bytes | bytearray | memoryview | str | Sequence[Any],
+) -> tuple[Any, ...]:
     """Deserialize node outputs from transport bytes."""
-    if isinstance(payload, Sequence) and not isinstance(payload, (bytes, bytearray, str)):
+    if isinstance(payload, Sequence) and not isinstance(
+        payload, (bytes, bytearray, memoryview, str)
+    ):
         raw_payload = list(payload)
         attachments: tuple[memoryview, ...] = ()
     else:
@@ -947,12 +1043,40 @@ def _join_mapped_values_as_list(values: Sequence[Any]) -> list[Any]:
     return list(values)
 
 
+def _per_item_values_hold_several_results(values: Sequence[Any], io_type: str) -> bool:
+    """Return whether any mapped item produced several results for one output slot."""
+    return io_type in _NON_LIST_SINGLE_VALUE_IO_TYPES and any(
+        type(value) is list for value in values
+    )
+
+
+def _flatten_per_item_results(values: Sequence[Any]) -> list[Any]:
+    """Concatenate each item's results in order, keeping single results as one entry."""
+    flattened: list[Any] = []
+    for value in values:
+        if type(value) is list:
+            flattened.extend(value)
+            continue
+        flattened.append(value)
+    return flattened
+
+
 def join_mapped_values(values: Sequence[Any], io_type: str, is_list: bool) -> Any:
     """Reassemble ordered per-item mapped outputs into one proxy output value."""
     if not values:
         raise ValueError("Mapped execution produced no outputs to aggregate.")
 
     normalized_io_type = str(io_type)
+    if not is_list and _per_item_values_hold_several_results(values, normalized_io_type):
+        flattened_results = _flatten_per_item_results(values)
+        logger.info(
+            "Flattening %d mapped %s item outputs into a %d-entry ComfyUI list because "
+            "items ran their producer several times.",
+            len(values),
+            normalized_io_type,
+            len(flattened_results),
+        )
+        return flattened_results
     if normalized_io_type == "CONDITIONING":
         return MappedOutputValue(
             items=tuple(copy.deepcopy(value) for value in values),

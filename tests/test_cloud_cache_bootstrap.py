@@ -865,6 +865,101 @@ def test_modal_cloud_node_cache_key_uses_boundary_source_signature_for_unhashabl
     assert second_key == first_key
     assert different_key != first_key
 
+def test_node_cache_key_accepts_none_values_in_signature(
+    modal_cloud_module: Any,
+) -> None:
+    """A literal `None` is signature data, not the unhashable marker."""
+    with_none = ["KSampler", False, ("denoise", None)]
+    with_value = ["KSampler", False, ("denoise", 0.5)]
+
+    none_key = modal_cloud_module._node_output_cache_key(with_none)
+
+    assert isinstance(none_key, str)
+    assert none_key.startswith("NC_")
+    assert none_key == modal_cloud_module._node_output_cache_key(list(with_none))
+    assert none_key != modal_cloud_module._node_output_cache_key(with_value)
+
+
+def test_node_cache_key_hashes_bridge_ref_boundary_without_source_signature(
+    modal_cloud_module: Any,
+    monkeypatch: Any,
+) -> None:
+    """Transportable boundary inputs fed by a session-bridge ref must still get a stable key.
+
+    Regression: such inputs carry `source_signature=None`, which the
+    canonicalizer used to treat as unhashable, so KSampler and every other
+    downstream node in the component never persisted or restored its outputs.
+    """
+
+    class FakeDynPrompt:
+        """Minimal dynamic prompt wrapper backed by one prompt dict."""
+
+        def __init__(self, prompt: dict[str, Any]) -> None:
+            """Store the prompt used by the cache-key rebuild."""
+            self._prompt = prompt
+
+        def has_node(self, node_id: str) -> bool:
+            """Return whether the requested node exists in the prompt."""
+            return str(node_id) in self._prompt
+
+        def get_node(self, node_id: str) -> dict[str, Any]:
+            """Return the stored node payload."""
+            return self._prompt[str(node_id)]
+
+    monkeypatch.setattr(
+        _cloud_node_output_cache_owner(),
+        "_load_nodes_module",
+        lambda: types.SimpleNamespace(
+            NODE_CLASS_MAPPINGS={"SetLatentNoiseMask": type("SetLatentNoiseMask", (), {})}
+        ),
+    )
+    monkeypatch.setattr(
+        _cloud_node_output_cache_owner(),
+        "_include_unique_id_in_input_signature",
+        lambda class_type: False,
+    )
+    boundary_spec = [
+        {
+            "proxy_input_name": "remote_input_0",
+            "io_type": "MASK",
+            "targets": [{"node_id": "7", "input_name": "mask"}],
+        }
+    ]
+
+    def cache_key_for(bridge_key: str) -> str | None:
+        """Build the distributed cache key for a prompt fed by one bridge ref."""
+        prompt = {"7": {"class_type": "SetLatentNoiseMask", "inputs": {}}}
+        bridge_ref = {
+            "__comfy_modal_remote_session_bridge_ref__": True,
+            "bridge_key": bridge_key,
+            "node_id": "3",
+            "output_index": 0,
+        }
+        modal_cloud_module._apply_boundary_inputs(
+            prompt,
+            boundary_spec,
+            {"remote_input_0": object()},
+            cache_signature_inputs={"remote_input_0": bridge_ref},
+        )
+        cache_key_set = types.SimpleNamespace(
+            dynprompt=FakeDynPrompt(prompt),
+            is_changed_cache=types.SimpleNamespace(is_changed={"7": False}),
+            get_ordered_ancestry=lambda current_dynprompt, node_id: ([], {}),
+            include_node_id_in_input=lambda: False,
+            get_data_key=lambda node_id: None,
+        )
+        return modal_cloud_module._node_output_cache_key_from_key_set_sync(
+            cache_key_set, "7"
+        )
+
+    first_key = cache_key_for("RSB_same")
+
+    assert isinstance(first_key, str)
+    assert first_key.startswith("NC_")
+    assert cache_key_for("RSB_same") == first_key
+    assert cache_key_for("RSB_other") != first_key
+
+
 def test_modal_cloud_node_cache_key_treats_nested_two_item_lists_as_data(
     modal_cloud_module: Any,
     monkeypatch: Any,

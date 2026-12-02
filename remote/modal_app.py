@@ -200,6 +200,7 @@ from .modal_deployment import (
     _lookup_deployed_remote_engine,
     _lookup_deployed_remote_engine_with_retry,
     _lookup_protocol_current_remote_engine,
+    _lookup_protocol_current_remote_engine_or_auto_deploy,
     _mapped_lane_affinity_key,
     _modal_auto_deploy_state,
     _modal_cloud_settings_override,
@@ -1131,7 +1132,7 @@ async def invoke_remote_engine_async(
         if _payload_has_implicit_batch_split(payload, kwargs_payload):
             if execution_mode != "local" and modal is not None:
                 await asyncio.to_thread(
-                    _lookup_protocol_current_remote_engine,
+                    _lookup_protocol_current_remote_engine_or_auto_deploy,
                     payload,
                 )
             return await _invoke_implicitly_mapped_subgraph_async(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import struct
 import tracemalloc
 from fractions import Fraction
 from types import SimpleNamespace
@@ -195,21 +196,35 @@ def test_binary_transport_rejects_truncated_attachments(serialization_module: An
 
 
 def _transport_test_tensors(torch: Any) -> list[Any]:
-    """Return tensors covering dtypes, empty and scalar shapes, and strided layouts."""
+    """Return tensors covering dtypes, empty, scalar, offset, and strided layouts."""
     tensors = [
         torch.arange(24, dtype=torch.float32).reshape(2, 3, 4),
         torch.arange(24, dtype=torch.float32).reshape(4, 6).t(),
+        torch.arange(6, dtype=torch.float32)[::2][:1],
+        torch.arange(6, dtype=torch.float32)[::2][:0],
+        torch.arange(6, dtype=torch.float32).reshape(2, 3)[::2, ::2][:1, :1],
+        torch.tensor(3.5, dtype=torch.float32).expand(1),
+        torch.arange(10, dtype=torch.float32)[3:7],
+        torch.tensor([1.0, -2.0], dtype=torch.float32).neg(),
         torch.linspace(-2, 2, 10, dtype=torch.float16),
         torch.linspace(-2, 2, 10, dtype=torch.bfloat16),
         torch.arange(-5, 5, dtype=torch.int64),
         torch.arange(7, dtype=torch.uint8),
         torch.tensor([True, False, True]),
         torch.tensor(3.5, dtype=torch.float64),
+        torch.tensor([1 + 2j, 3 - 4j], dtype=torch.complex64),
         torch.empty((0, 3), dtype=torch.float32),
+        torch.empty((2, 0), dtype=torch.float32).t(),
     ]
     if hasattr(torch, "float8_e4m3fn"):
         tensors.append(torch.linspace(-1, 1, 8).to(torch.float8_e4m3fn))
     return tensors
+
+
+def _build_raw_safetensors_attachment(header_obj: Any, data: bytes) -> bytes:
+    """Assemble one raw safetensors payload from a header mapping and data bytes."""
+    header = json.dumps(header_obj, separators=(",", ":")).encode("utf-8")
+    return struct.pack("<Q", len(header)) + header + data
 
 
 def test_tensor_attachment_matches_safetensors_save_bytes(serialization_module: Any) -> None:
@@ -219,7 +234,11 @@ def test_tensor_attachment_matches_safetensors_save_bytes(serialization_module: 
 
     for tensor in _transport_test_tensors(torch):
         expected = safetensors_torch.save({"value": tensor.contiguous()})
-        assert serialization_module._serialize_tensor_bytes(tensor) == expected, tensor.dtype
+        assert serialization_module._serialize_tensor_bytes(tensor) == expected, (
+            tensor.dtype,
+            tuple(tensor.shape),
+            tensor.stride(),
+        )
 
 
 def test_tensor_transport_round_trips_every_test_dtype(serialization_module: Any) -> None:
@@ -234,11 +253,31 @@ def test_tensor_transport_round_trips_every_test_dtype(serialization_module: Any
     for original, restored in zip(tensors, decoded, strict=True):
         assert restored.dtype == original.dtype
         assert restored.shape == original.shape
-        assert torch.equal(
-            restored.reshape(-1).view(torch.uint8),
-            original.contiguous().reshape(-1).view(torch.uint8),
-        )
+        if original.numel() > 0:
+            assert torch.equal(
+                restored.reshape(-1).view(torch.uint8),
+                original.contiguous()
+                .reshape(-1)
+                .clone(memory_format=torch.contiguous_format)
+                .view(torch.uint8),
+            )
     decoded[0].add_(1)
+
+
+def test_tensor_transport_round_trips_conjugate_and_inference_tensors(
+    serialization_module: Any,
+) -> None:
+    """Conjugate views and inference-mode tensors should round-trip accurately."""
+    torch = pytest.importorskip("torch")
+    conj_tensor = torch.tensor([1 + 2j, 3 - 4j], dtype=torch.complex64).conj()
+    with torch.inference_mode():
+        inference_slice = torch.arange(6, dtype=torch.float32)[::2][:1]
+        encoded = serialization_module.serialize_node_outputs((conj_tensor, inference_slice))
+
+    decoded_conj, decoded_slice = serialization_module.deserialize_node_outputs(encoded)
+
+    assert torch.equal(decoded_conj, torch.tensor([1 - 2j, 3 + 4j], dtype=torch.complex64))
+    assert torch.equal(decoded_slice, torch.tensor([0.0], dtype=torch.float32))
 
 
 def test_tensor_transport_decodes_writers_that_used_safetensors_save(
@@ -270,13 +309,21 @@ def test_tensor_transport_accepts_bytearray_and_memoryview(serialization_module:
     """Readers should decode binary envelopes from any contiguous byte buffer."""
     torch = pytest.importorskip("torch")
     tensor = torch.arange(6, dtype=torch.float32)
-    encoded = serialization_module.serialize_node_inputs({"tensor": tensor, "raw": b"xy"})
+    encoded_inputs = serialization_module.serialize_node_inputs({"tensor": tensor, "raw": b"xy"})
+    encoded_outputs = serialization_module.serialize_node_outputs((tensor, b"xy"))
 
-    for payload in (bytearray(encoded), memoryview(encoded)):
+    for payload in (bytearray(encoded_inputs), memoryview(encoded_inputs)):
         decoded = serialization_module.deserialize_node_inputs(payload)
         assert torch.equal(decoded["tensor"], tensor)
         assert decoded["raw"] == b"xy"
         assert isinstance(decoded["raw"], bytes)
+
+    for payload in (bytearray(encoded_outputs), memoryview(encoded_outputs)):
+        decoded_outputs = serialization_module.deserialize_node_outputs(payload)
+        assert torch.equal(decoded_outputs[0], tensor)
+        assert decoded_outputs[1] == b"xy"
+        assert isinstance(decoded_outputs[1], bytes)
+        assert serialization_module.coerce_serialized_node_outputs(payload) == encoded_outputs
 
 
 def test_decoded_tensors_do_not_keep_the_payload_alive(serialization_module: Any) -> None:
@@ -307,16 +354,107 @@ def test_tensor_transport_decodes_to_cpu_under_a_non_cpu_default_device(
     assert torch.equal(decoded, tensor)
 
 
-def test_tensor_attachment_rejects_mismatched_data_offsets(serialization_module: Any) -> None:
-    """A tensor attachment whose offsets disagree with its shape must fail loudly."""
-    torch = pytest.importorskip("torch")
-    attachment = bytearray(
-        serialization_module._serialize_tensor_bytes(torch.zeros(4, dtype=torch.float32))
-    )
-    corrupted = bytes(attachment).replace(b'"data_offsets":[0,16]', b'"data_offsets":[0,12]')
+def test_tensor_attachment_rejects_mismatched_and_partial_data_offsets(
+    serialization_module: Any,
+) -> None:
+    """Attachments with mismatched lengths, partial coverage, or non-integer offsets must fail."""
+    pytest.importorskip("torch")
 
+    mismatched_length = _build_raw_safetensors_attachment(
+        {"value": {"dtype": "F32", "shape": [4], "data_offsets": [0, 12]}},
+        b"\x00" * 12,
+    )
     with pytest.raises(ValueError, match="do not match its shape and dtype"):
-        serialization_module._deserialize_tensor_bytes(corrupted)
+        serialization_module._deserialize_tensor_bytes(mismatched_length)
+
+    leading_bytes = _build_raw_safetensors_attachment(
+        {"value": {"dtype": "F32", "shape": [4], "data_offsets": [4, 20]}},
+        b"\x00" * 20,
+    )
+    trailing_bytes = _build_raw_safetensors_attachment(
+        {"value": {"dtype": "F32", "shape": [4], "data_offsets": [0, 16]}},
+        b"\x00" * 20,
+    )
+    partial_range = _build_raw_safetensors_attachment(
+        {"value": {"dtype": "F32", "shape": [4], "data_offsets": [4, 20]}},
+        b"\x00" * 24,
+    )
+    for malformed in (leading_bytes, trailing_bytes, partial_range):
+        with pytest.raises(ValueError, match="cover the entire data section"):
+            serialization_module._deserialize_tensor_bytes(malformed)
+
+    for bad_offsets in ([False, True], [0.0, 16.0], ["0", "16"], [0]):
+        bad_payload = _build_raw_safetensors_attachment(
+            {"value": {"dtype": "U8", "shape": [1], "data_offsets": bad_offsets}},
+            b"\x00",
+        )
+        with pytest.raises(ValueError, match="data offsets must contain two integers"):
+            serialization_module._deserialize_tensor_bytes(bad_payload)
+
+    extra_entry = _build_raw_safetensors_attachment(
+        {
+            "value": {"dtype": "U8", "shape": [1], "data_offsets": [0, 1]},
+            "extra": {"dtype": "U8", "shape": [1], "data_offsets": [1, 2]},
+        },
+        b"\x00\x01",
+    )
+    with pytest.raises(ValueError, match="unexpected safetensors entries"):
+        serialization_module._deserialize_tensor_bytes(extra_entry)
+
+
+def test_tensor_attachment_reader_matches_safetensors_load_parity(
+    serialization_module: Any,
+) -> None:
+    """The replacement reader should agree with safetensors.load on valid and malformed payloads."""
+    torch = pytest.importorskip("torch")
+    safetensors_torch = pytest.importorskip("safetensors.torch")
+
+    for tensor in _transport_test_tensors(torch):
+        raw = safetensors_torch.save({"value": tensor.contiguous()})
+        expected = safetensors_torch.load(raw)["value"]
+        actual = serialization_module._deserialize_tensor_bytes(raw)
+        assert actual.dtype == expected.dtype
+        assert actual.shape == expected.shape
+        if expected.numel() > 0:
+            assert torch.equal(
+                actual.reshape(-1).view(torch.uint8),
+                expected.reshape(-1).view(torch.uint8),
+            )
+
+    malformed_cases = [
+        b"",
+        struct.pack("<Q", 0),
+        struct.pack("<Q", 10) + b"{}",
+        _build_raw_safetensors_attachment(
+            {"value": {"dtype": "F32", "shape": [4], "data_offsets": [0, 12]}},
+            b"\x00" * 16,
+        ),
+        _build_raw_safetensors_attachment(
+            {"value": {"dtype": "F32", "shape": [4], "data_offsets": [4, 20]}},
+            b"\x00" * 20,
+        ),
+        _build_raw_safetensors_attachment(
+            {"value": {"dtype": "F32", "shape": [4], "data_offsets": [0, 16]}},
+            b"\x00" * 20,
+        ),
+        _build_raw_safetensors_attachment(
+            {"value": {"dtype": "F32", "shape": [1 << 62, 1 << 62], "data_offsets": [0, 16]}},
+            b"\x00" * 16,
+        ),
+        _build_raw_safetensors_attachment(
+            {"value": {"dtype": "F32", "shape": [4], "data_offsets": [16, 0]}},
+            b"\x00" * 16,
+        ),
+        _build_raw_safetensors_attachment(
+            {"__metadata__": {"bad": 1}, "value": {"dtype": "U8", "shape": [1], "data_offsets": [0, 1]}},
+            b"\x00",
+        ),
+    ]
+    for malformed in malformed_cases:
+        with pytest.raises(Exception):
+            safetensors_torch.load(malformed)
+        with pytest.raises(ValueError):
+            serialization_module._deserialize_tensor_bytes(malformed)
 
 
 def test_binary_transport_copies_tensor_data_once(serialization_module: Any) -> None:
@@ -542,3 +680,59 @@ def test_join_mapped_latents_adapts_batches_to_scheduler_list_contract(
     assert len(heterogeneous_result) == 2
     assert heterogeneous_result[0]["samples"].shape == (1, 4, 32, 32)
     assert heterogeneous_result[1]["samples"].shape == (1, 4, 35, 35)
+
+
+def test_mapped_items_with_several_image_results_join_into_one_flat_list(
+    serialization_module: Any,
+) -> None:
+    """Regression: per-item result lists must not nest inside the joined proxy list.
+
+    Each mapped item ran VAEDecode once per prompt, so each item returned a list
+    of differently sized images. The local SaveImageTextDataSetToFolder node then
+    received ``[[img, ...], [img, ...]]`` and failed with "Expected torch.Tensor".
+    """
+    torch = pytest.importorskip("torch")
+    item_0 = [torch.zeros(1, 4, 4, 3), torch.ones(1, 4, 4, 3)]
+    item_1 = [torch.full((1, 6, 5, 3), 2.0), torch.full((1, 6, 5, 3), 3.0)]
+
+    joined = serialization_module.join_mapped_values_for_scheduler(
+        [item_0, item_1],
+        io_type="IMAGE",
+        is_list=False,
+        scheduler_is_list=True,
+    )
+
+    assert isinstance(joined, list)
+    assert [tensor.shape for tensor in joined] == [
+        (1, 4, 4, 3),
+        (1, 4, 4, 3),
+        (1, 6, 5, 3),
+        (1, 6, 5, 3),
+    ]
+    assert [float(tensor.flatten()[0]) for tensor in joined] == [0.0, 1.0, 2.0, 3.0]
+
+
+def test_mapped_multi_results_keep_order_with_single_result_items(
+    serialization_module: Any,
+) -> None:
+    """An item with one result and an item with several flatten in item order."""
+    joined = serialization_module.join_mapped_values(
+        ["only-a", ["b-1", "b-2"]],
+        "STRING",
+        is_list=False,
+    )
+
+    assert joined == ["only-a", "b-1", "b-2"]
+
+
+def test_conditioning_item_lists_are_not_flattened(serialization_module: Any) -> None:
+    """A single CONDITIONING value is itself a list, so item boundaries are kept."""
+    values = [
+        [["cond-a", {"pooled_output": "pool-a"}]],
+        [["cond-b", {"pooled_output": "pool-b"}]],
+    ]
+
+    joined = serialization_module.join_mapped_values(values, "CONDITIONING", is_list=False)
+
+    assert serialization_module.is_mapped_output_value(joined)
+    assert serialization_module.unwrap_mapped_output_value(joined) == values

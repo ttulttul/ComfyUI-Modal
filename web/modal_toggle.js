@@ -31,6 +31,7 @@ const LOCAL_MODAL_NODE_IDS = new Set([
   "VastRemoteConfiguration",
   "SshRemoteConfiguration",
   "R2StorageBackingConfiguration",
+  "SynchronizeFolderConfiguration",
   "RemoteExecutionConfigurator",
 ]);
 const WORKFLOW_MODAL_CONFIG_KEY = "comfy_modal";

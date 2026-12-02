@@ -522,11 +522,11 @@ def test_settings_defaults_invocation_dict_name_from_app_name(
     assert settings.invocation_dict_name == "my-modal-app-invocations"
 
 
-def test_settings_defaults_node_cache_max_bytes_to_five_mib(
+def test_settings_defaults_node_cache_max_bytes_to_ten_mib(
     settings_module: Any,
     monkeypatch: Any,
 ) -> None:
-    """The distributed node-cache size cap should default to 5 MiB."""
+    """The distributed node-cache size cap should default to 10 MiB."""
     monkeypatch.delenv("COMFY_MODAL_NODE_CACHE_MAX_BYTES", raising=False)
     settings_module.get_settings.cache_clear()
     try:
@@ -534,7 +534,7 @@ def test_settings_defaults_node_cache_max_bytes_to_five_mib(
     finally:
         settings_module.get_settings.cache_clear()
 
-    assert settings.node_output_cache_max_bytes == 5 * 1024 * 1024
+    assert settings.node_output_cache_max_bytes == 10 * 1024 * 1024
 
 
 def test_settings_reads_node_cache_overrides(

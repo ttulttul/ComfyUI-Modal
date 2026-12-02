@@ -8,8 +8,12 @@ import itertools
 from dataclasses import dataclass
 import logging
 import threading
-from typing import Any, Awaitable, Callable, Mapping
+from typing import Any, Awaitable, Callable, Iterable, Mapping
 
+from ..remote_protocol import (
+    SYNCHRONIZED_FILES_PAYLOAD_KEY,
+    carry_comfy_list_input_counts,
+)
 from ..serialization import (
     deserialize_node_inputs,
     deserialize_node_outputs,
@@ -63,7 +67,9 @@ try:
 except ModuleNotFoundError:  # pragma: no cover - local fallback environments.
     modal = None
 
-_IMPLICIT_BATCH_PRESERVING_TARGETS = frozenset({("CreateVideo", "images")})
+_IMPLICIT_BATCH_PRESERVING_TARGETS = frozenset(
+    {("CreateVideo", "images"), ("RemakeConditioning", "source")}
+)
 _MAPPED_PROGRESS_NODE_IDS_LOCK = threading.Lock()
 _MAPPED_PROGRESS_NODE_IDS: dict[tuple[str, str, str], str] = {}
 
@@ -163,6 +169,11 @@ def _shared_subgraph_payload_fields(payload: dict[str, Any]) -> dict[str, Any]:
     snapshot_profile_key = payload.get("snapshot_profile_key")
     if isinstance(snapshot_profile_key, str) and snapshot_profile_key.strip():
         shared_fields["snapshot_profile_key"] = snapshot_profile_key.strip()
+    synchronized_files = payload.get(SYNCHRONIZED_FILES_PAYLOAD_KEY)
+    if synchronized_files:
+        shared_fields[SYNCHRONIZED_FILES_PAYLOAD_KEY] = copy.deepcopy(
+            synchronized_files
+        )
     remote_session = payload.get("remote_session")
     if remote_session is not None:
         shared_fields["remote_session"] = copy.deepcopy(remote_session)
@@ -204,6 +215,7 @@ def _build_phase_subgraph_payload(
             if str(node_id)
         ],
     }
+    carry_comfy_list_input_counts(payload, phase_payload)
     if suppress_status_stream:
         phase_payload["suppress_status_stream"] = True
     if lane_id is not None:
@@ -380,6 +392,7 @@ def _build_mapped_item_payload(
             item_count=item_count,
         )
     item_payload = copy.deepcopy(payload)
+    carry_comfy_list_input_counts(payload, item_payload)
     item_payload["payload_kind"] = "subgraph"
     item_payload[
         "component_id"
@@ -485,6 +498,7 @@ def _build_static_mapped_payload(payload: dict[str, Any]) -> dict[str, Any]:
             suppress_status_stream=True,
         )
     static_payload = copy.deepcopy(payload)
+    carry_comfy_list_input_counts(payload, static_payload)
     static_payload["payload_kind"] = "subgraph"
     static_payload[
         "component_id"
@@ -809,7 +823,7 @@ def _split_batch_boundary_inputs(
             payload,
             boundary_input,
         )
-        if preserving_targets:
+        if preserving_targets and not isinstance(input_value, list):
             logger.info(
                 "Skipping implicit batch split for boundary input %s io_type=%s "
                 "because target sockets consume the complete tensor batch: %s.",
@@ -1147,6 +1161,35 @@ def _partition_implicit_batched_execute_nodes(
     return static_execute_node_ids, mapped_execute_node_ids
 
 
+def _build_implicit_hybrid_payload(
+    payload: dict[str, Any],
+    *,
+    split_input_names: Iterable[str],
+    static_execute_node_ids: list[str],
+    mapped_execute_node_ids: list[str],
+) -> dict[str, Any]:
+    """Return the static-plus-mapped payload used for implicit per-item execution.
+
+    Multi-item list counts survive for every input except the split ones, even
+    when an input is declared only inside a phase definition; each phase payload
+    later keeps just the counts for inputs that phase receives.
+    """
+    hybrid_payload = copy.deepcopy(payload)
+    carry_comfy_list_input_counts(
+        payload,
+        hybrid_payload,
+        excluded_input_names=split_input_names,
+        restrict_to_received=False,
+    )
+    hybrid_payload["static_execute_node_ids"] = static_execute_node_ids
+    hybrid_payload["mapped_execute_node_ids"] = mapped_execute_node_ids
+    hybrid_payload["boundary_outputs"] = _annotate_implicit_batched_boundary_outputs(
+        payload,
+        mapped_execute_node_ids,
+    )
+    return hybrid_payload
+
+
 def _annotate_implicit_batched_boundary_outputs(
     payload: dict[str, Any],
     mapped_execute_node_ids: list[str],
@@ -1301,12 +1344,11 @@ async def _invoke_implicitly_mapped_subgraph_async(
         payload,
         split_inputs,
     )
-    hybrid_payload = copy.deepcopy(payload)
-    hybrid_payload["static_execute_node_ids"] = static_execute_node_ids
-    hybrid_payload["mapped_execute_node_ids"] = mapped_execute_node_ids
-    hybrid_payload["boundary_outputs"] = _annotate_implicit_batched_boundary_outputs(
+    hybrid_payload = _build_implicit_hybrid_payload(
         payload,
-        mapped_execute_node_ids,
+        split_input_names=split_inputs,
+        static_execute_node_ids=static_execute_node_ids,
+        mapped_execute_node_ids=mapped_execute_node_ids,
     )
     _emit_mapped_progressive_preview_start(hybrid_payload, total_items)
     cleanup_payload = _build_remote_session_cleanup_payload(hybrid_payload)

@@ -409,10 +409,13 @@ def test_invoke_remote_engine_async_propagates_local_interrupt_to_modal(
     assert len(observed_cancellation_events) == 1
     assert observed_cancellation_events[0].is_set()
 
-def test_invoke_remote_engine_async_releases_decoded_inputs_before_dispatch(
+
+@pytest.mark.parametrize("use_async", [True, False])
+def test_invoke_remote_engine_releases_decoded_inputs_before_dispatch(
     remote_modal_app_module: Any,
     serialization_module: Any,
     monkeypatch: Any,
+    use_async: bool,
 ) -> None:
     """The implicit-split check must not keep a decoded copy of the inputs during the remote call."""
     torch = pytest.importorskip("torch")
@@ -432,6 +435,7 @@ def test_invoke_remote_engine_async_releases_decoded_inputs_before_dispatch(
         cancellation_event: threading.Event | None = None,
     ) -> bytes:
         """Record whether any decoded input copy is still alive when dispatch starts."""
+        del payload, kwargs_payload, cancellation_event
         gc.collect()
         live_at_dispatch.append(any(ref() is not None for ref in decoded_tensor_refs))
         return serialization_module.serialize_node_outputs((None,))
@@ -443,13 +447,12 @@ def test_invoke_remote_engine_async_releases_decoded_inputs_before_dispatch(
     kwargs_payload = serialization_module.serialize_node_inputs(
         {"remote_input_0": torch.zeros((4, 8, 8, 3), dtype=torch.float32)}
     )
+    payload = {"component_id": "component-1", "payload_kind": "subgraph"}
 
-    asyncio.run(
-        remote_modal_app_module.invoke_remote_engine_async(
-            {"component_id": "component-1", "payload_kind": "subgraph"},
-            kwargs_payload,
-        )
-    )
+    if use_async:
+        asyncio.run(remote_modal_app_module.invoke_remote_engine_async(payload, kwargs_payload))
+    else:
+        remote_modal_app_module.invoke_remote_engine(payload, kwargs_payload)
 
     assert decoded_tensor_refs, "the implicit-split check should decode the inputs once"
     assert live_at_dispatch == [False]

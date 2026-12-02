@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import json
 import logging
 from pathlib import Path
+import sys
 import threading
 import time
 from typing import Any, Callable, Iterable, Mapping
@@ -15,6 +16,7 @@ try:
     from .cloud_durable_invocation import _durable_object_store
     from .cloud_runtime_context import session_bridge_store, snapshot_profile_store
     from .durable_state import DurableObjectRef, DurableStateError
+    from .remote_protocol import SYNCHRONIZED_FILES_PAYLOAD_KEY
     from .serialization import (
         deserialize_node_inputs,
         deserialize_node_outputs,
@@ -43,6 +45,7 @@ except ImportError:  # pragma: no cover - flat Modal-container import.
     from cloud_durable_invocation import _durable_object_store
     from cloud_runtime_context import session_bridge_store, snapshot_profile_store
     from durable_state import DurableObjectRef, DurableStateError
+    from remote_protocol import SYNCHRONIZED_FILES_PAYLOAD_KEY
     from serialization import (
         deserialize_node_inputs,
         deserialize_node_outputs,
@@ -97,6 +100,7 @@ _DURABLE_BRIDGE_SERIALIZATION_IO_TYPES = frozenset(
 _DURABLE_BRIDGE_REHYDRATION_IO_TYPES = frozenset(
     {"CLIP", "MODEL", "NOISE", "SAMPLER", "VAE"}
 )
+_SAMPLING_OUTPUT_IO_TYPE = "LATENT"
 
 
 @dataclass(frozen=True)
@@ -602,6 +606,35 @@ def _restore_serialized_remote_session_bridge_value(
     return restored_value
 
 
+def _bridge_output_supports_rehydration(io_type: str) -> bool:
+    """Return whether a bridge output should be rebuilt from its producing node.
+
+    Known runtime objects (models, VAEs, samplers) and any custom type that the
+    transport cannot serialize, such as a custom node's loaded detector model,
+    are rebuilt by re-running only the producing node's dependency closure.
+    """
+    normalized_io_type = str(io_type or "")
+    return (
+        normalized_io_type in _DURABLE_BRIDGE_REHYDRATION_IO_TYPES
+        or normalized_io_type not in _DURABLE_BRIDGE_SERIALIZATION_IO_TYPES
+    )
+
+
+def _single_node_rehydration_node_data(
+    payload: Mapping[str, Any],
+    class_type: str,
+) -> dict[str, Any]:
+    """Return the runtime context a single-node rehydration needs on any worker."""
+    node_data: dict[str, Any] = {"class_type": class_type}
+    custom_nodes_bundle = payload.get("custom_nodes_bundle")
+    if isinstance(custom_nodes_bundle, str) and custom_nodes_bundle.strip():
+        node_data["custom_nodes_bundle"] = custom_nodes_bundle
+    synchronized_files = payload.get(SYNCHRONIZED_FILES_PAYLOAD_KEY)
+    if synchronized_files:
+        node_data[SYNCHRONIZED_FILES_PAYLOAD_KEY] = copy.deepcopy(synchronized_files)
+    return node_data
+
+
 def _build_durable_bridge_rehydration_plan(
     *,
     payload: dict[str, Any],
@@ -610,7 +643,7 @@ def _build_durable_bridge_rehydration_plan(
     io_type: str,
 ) -> dict[str, Any] | None:
     """Return a direct rehydration plan when one bridge output can be rebuilt without replay."""
-    if str(io_type or "") not in _DURABLE_BRIDGE_REHYDRATION_IO_TYPES:
+    if not _bridge_output_supports_rehydration(io_type):
         return None
     prompt = payload.get("subgraph_prompt")
     if not isinstance(prompt, dict):
@@ -637,13 +670,9 @@ def _build_durable_bridge_rehydration_plan(
         normalized_inputs[str(input_name)] = normalized_value
 
     if not has_linked_input:
-        node_data: dict[str, Any] = {"class_type": class_type}
-        custom_nodes_bundle = payload.get("custom_nodes_bundle")
-        if isinstance(custom_nodes_bundle, str) and custom_nodes_bundle.strip():
-            node_data["custom_nodes_bundle"] = custom_nodes_bundle
         return {
             "kind": "single_node_output",
-            "node_data": node_data,
+            "node_data": _single_node_rehydration_node_data(payload, class_type),
             "node_inputs": normalized_inputs,
         }
 
@@ -813,17 +842,43 @@ def _bridge_record_replays_sampling_node(record: RemoteSessionBridgeRecord) -> b
     return _subgraph_contains_sampling_node(subgraph_prompt, required_node_ids)
 
 
+def _registered_node_class(class_type: str) -> Any | None:
+    """Return an already-registered ComfyUI node class without importing ComfyUI."""
+    nodes_module = sys.modules.get("nodes")
+    node_class_mappings = getattr(nodes_module, "NODE_CLASS_MAPPINGS", None)
+    if not isinstance(node_class_mappings, Mapping):
+        return None
+    return node_class_mappings.get(class_type)
+
+
+def _is_sampling_class_type(class_type: str) -> bool:
+    """Return whether a node class performs expensive denoising rather than setup.
+
+    Sampler-named helpers such as ``KSamplerSelect`` or ``SamplerEulerAncestral``
+    only build a sampler object; real sampling nodes produce a LATENT. When the
+    class is not registered, fall back to the conservative name match.
+    """
+    if "sampler" not in class_type.lower():
+        return False
+    node_class = _registered_node_class(class_type)
+    if node_class is None:
+        return True
+    return_types = getattr(node_class, "RETURN_TYPES", None)
+    if not isinstance(return_types, (tuple, list)):
+        return True
+    return _SAMPLING_OUTPUT_IO_TYPE in {str(io_type) for io_type in return_types}
+
+
 def _subgraph_contains_sampling_node(
     subgraph_prompt: Mapping[str, Any],
     node_ids: Iterable[str],
 ) -> bool:
-    """Return whether any selected node looks like sampler work."""
+    """Return whether any selected node performs sampler work."""
     for node_id in node_ids:
         prompt_node = subgraph_prompt.get(node_id)
         if not isinstance(prompt_node, Mapping):
             continue
-        class_type = str(prompt_node.get("class_type") or "")
-        if "sampler" in class_type.lower():
+        if _is_sampling_class_type(str(prompt_node.get("class_type") or "")):
             return True
     return False
 

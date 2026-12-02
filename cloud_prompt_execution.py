@@ -26,6 +26,7 @@ try:
         _patched_folder_paths_absolute_lookup,
         _rewrite_modal_asset_references,
     )
+    from .cloud_synchronized_files import materialize_synchronized_files
     from .cloud_node_output_cache import (
         _PersistedNodeCacheRestoreState,
         _boundary_output_node_ids,
@@ -67,8 +68,14 @@ try:
         _store_remote_session_bridge_value,
         remote_session_store,
     )
+    from .cloud_list_inputs import (
+        as_comfy_list_input,
+        comfy_list_input_count,
+        install_list_input_expansion,
+    )
     from .remote_protocol import (
         BOUNDARY_INPUT_SIGNATURES_KEY as _BOUNDARY_INPUT_SIGNATURES_KEY,
+        COMFY_LIST_INPUT_COUNTS_KEY,
     )
     from .serialization import (
         coerce_serialized_node_outputs,
@@ -99,6 +106,7 @@ except ImportError:  # pragma: no cover - flat Modal-container import.
         _patched_folder_paths_absolute_lookup,
         _rewrite_modal_asset_references,
     )
+    from cloud_synchronized_files import materialize_synchronized_files
     from cloud_node_output_cache import (
         _PersistedNodeCacheRestoreState,
         _boundary_output_node_ids,
@@ -140,8 +148,14 @@ except ImportError:  # pragma: no cover - flat Modal-container import.
         _store_remote_session_bridge_value,
         remote_session_store,
     )
+    from cloud_list_inputs import (
+        as_comfy_list_input,
+        comfy_list_input_count,
+        install_list_input_expansion,
+    )
     from remote_protocol import (
         BOUNDARY_INPUT_SIGNATURES_KEY as _BOUNDARY_INPUT_SIGNATURES_KEY,
+        COMFY_LIST_INPUT_COUNTS_KEY,
     )
     from serialization import (
         coerce_serialized_node_outputs,
@@ -666,6 +680,7 @@ def _execute_node_locally_raw(
     custom_nodes_root = _extract_custom_nodes_bundle(
         node_data.get("custom_nodes_bundle")
     )
+    materialize_synchronized_files(node_data)
     _ensure_comfy_runtime_initialized(custom_nodes_root)
     kwargs = _rewrite_modal_asset_references(deserialize_node_inputs(kwargs_payload))
     component_id = str(
@@ -767,6 +782,7 @@ def _apply_boundary_inputs(
     boundary_input_specs: list[dict[str, Any]],
     hydrated_inputs: dict[str, Any],
     cache_signature_inputs: dict[str, Any] | None = None,
+    comfy_list_input_counts: Mapping[str, Any] | None = None,
 ) -> None:
     """Inject hydrated local boundary inputs into a remote subgraph prompt."""
     for boundary_input in boundary_input_specs:
@@ -779,13 +795,21 @@ def _apply_boundary_inputs(
             if boundary_input.get("io_type") is not None
             else None
         )
+        list_value = as_comfy_list_input(
+            value,
+            proxy_input_name=proxy_input_name,
+            expected_count=comfy_list_input_count(
+                comfy_list_input_counts, proxy_input_name
+            ),
+        )
         for target in boundary_input.get("targets", []):
             node_id = str(target["node_id"])
             input_name = str(target["input_name"])
             prompt_node = prompt[node_id]
-            prompt_node["inputs"][input_name] = _normalize_prompt_input_value(
-                value,
-                io_type=io_type,
+            prompt_node["inputs"][input_name] = (
+                list_value
+                if list_value is not None
+                else _normalize_prompt_input_value(value, io_type=io_type)
             )
             cache_signature = _boundary_input_cache_signature(
                 source_signature=boundary_input.get("source_signature"),
@@ -887,6 +911,7 @@ def _load_subgraph_execution_runtime(
     with _timed_phase("load_execution_module", component=component_id):
         execution = _load_execution_module()
         _install_metadata_safe_dynamic_prompt_wrapper(execution)
+        install_list_input_expansion(execution)
         cache_type, cache_args = _prompt_executor_cache_config(execution)
         custom_nodes_bundle_path = normalized_payload.get("custom_nodes_bundle")
         resolved_node_mapping = _ensure_prompt_node_classes_registered(
@@ -931,6 +956,9 @@ def _prepare_subgraph_execution(
             boundary_input_specs=list(normalized_payload.get("boundary_inputs", [])),
             hydrated_inputs=resolved_inputs,
             cache_signature_inputs=hydrated_inputs,
+            comfy_list_input_counts=normalized_payload.get(
+                COMFY_LIST_INPUT_COUNTS_KEY
+            ),
         )
     execution, cache_type, cache_args, resolved_node_mapping = (
         _load_subgraph_execution_runtime(
@@ -1397,6 +1425,7 @@ def execute_subgraph_locally(
         custom_nodes_root = _extract_custom_nodes_bundle(
             payload.get("custom_nodes_bundle")
         )
+        materialize_synchronized_files(payload)
         _ensure_comfy_runtime_initialized(custom_nodes_root)
         with _timed_phase("deserialize_boundary_inputs", component=component_id):
             hydrated_inputs = deserialize_node_inputs(kwargs_payload)

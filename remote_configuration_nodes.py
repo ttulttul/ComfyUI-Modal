@@ -16,6 +16,7 @@ if __package__:
         RemoteExecutionConfiguration,
         R2StorageBackingConfiguration,
         SshRemoteConfiguration,
+        SynchronizedFolderConfiguration,
         VastRemoteConfiguration,
     )
     from .remote_hosts import SshHostConfig
@@ -38,6 +39,7 @@ else:  # pragma: no cover - direct ComfyUI loading fallback.
         RemoteExecutionConfiguration,
         R2StorageBackingConfiguration,
         SshRemoteConfiguration,
+        SynchronizedFolderConfiguration,
         VastRemoteConfiguration,
     )
     from remote_hosts import SshHostConfig
@@ -62,6 +64,7 @@ MODAL_REMOTE_CONFIGURATION_NODE_ID = "ModalRemoteConfiguration"
 VAST_REMOTE_CONFIGURATION_NODE_ID = "VastRemoteConfiguration"
 SSH_REMOTE_CONFIGURATION_NODE_ID = "SshRemoteConfiguration"
 R2_STORAGE_CONFIGURATION_NODE_ID = "R2StorageBackingConfiguration"
+SYNCHRONIZE_FOLDER_CONFIGURATION_NODE_ID = "SynchronizeFolderConfiguration"
 REMOTE_CONFIGURATION_INPUT_GROUP = "configurations"
 REMOTE_CONFIGURATION_INPUT_PREFIX = "configuration_"
 REMOTE_CONFIGURATION_MAX_INPUTS = 32
@@ -73,6 +76,7 @@ REMOTE_CONFIGURATION_NODE_IDS = frozenset(
         VAST_REMOTE_CONFIGURATION_NODE_ID,
         SSH_REMOTE_CONFIGURATION_NODE_ID,
         R2_STORAGE_CONFIGURATION_NODE_ID,
+        SYNCHRONIZE_FOLDER_CONFIGURATION_NODE_ID,
     }
 )
 
@@ -167,6 +171,48 @@ def _r2_storage_inputs() -> list[io.Input]:
             ),
         ),
     ]
+
+
+class SynchronizeFolder(io.ComfyNode):
+    """Mirror one ComfyUI-relative folder into every remote execution environment."""
+
+    @classmethod
+    def define_schema(cls) -> io.Schema:
+        """Expose the folder path, relative to the local ComfyUI folder."""
+        return io.Schema(
+            node_id=SYNCHRONIZE_FOLDER_CONFIGURATION_NODE_ID,
+            display_name="Synchronize Folder",
+            category="Remote Execution/Configuration/Storage",
+            description=(
+                "Copy every file beneath a folder of the local ComfyUI installation "
+                "to the same relative path in each remote environment. Use it for "
+                "custom-node model folders that remote sync does not discover, such "
+                "as models/Nudenet."
+            ),
+            inputs=[
+                io.String.Input(
+                    "folder_path",
+                    default="models/",
+                    tooltip=(
+                        "Folder relative to the local ComfyUI folder, for example "
+                        "models/Nudenet. Everything beneath it is synchronized."
+                    ),
+                ),
+            ],
+            outputs=[RemoteConfigurationType.Output()],
+            hidden=[io.Hidden.unique_id],
+            is_experimental=True,
+        )
+
+    @classmethod
+    def execute(cls, **inputs: Any) -> io.NodeOutput:
+        """Build one validated synchronized-folder configuration value."""
+        configuration_id = _hidden_unique_id(cls) or str(
+            inputs.pop("unique_id", "synchronize-folder")
+        )
+        return io.NodeOutput(
+            synchronized_folder_configuration_from_inputs(configuration_id, inputs)
+        )
 
 
 class ModalConfiguration(io.ComfyNode):
@@ -398,9 +444,9 @@ class RemoteExecutionConfigurator(io.ComfyNode):
             display_name="Remote Execution Configurator",
             category="Remote Execution/Configuration",
             description=(
-                "Collect the Modal, Vast.ai, and SSH capacity pools plus shared "
-                "storage backings available to this workflow's remote execution "
-                "planner."
+                "Collect the Modal, Vast.ai, and SSH capacity pools, shared "
+                "storage backings, and synchronized folders available to this "
+                "workflow's remote execution planner."
             ),
             inputs=[
                 io.Autogrow.Input(
@@ -512,6 +558,19 @@ def r2_storage_configuration_from_inputs(
         write_back_mode=str(inputs.get("write_back_mode") or "async")
         .strip()
         .casefold(),
+    )
+
+
+def synchronized_folder_configuration_from_inputs(
+    configuration_id: str,
+    inputs: Mapping[str, Any],
+) -> SynchronizedFolderConfiguration:
+    """Build one synchronized-folder configuration from queued widget inputs."""
+    folder_path = str(inputs.get("folder_path") or "")
+    return SynchronizedFolderConfiguration(
+        configuration_id=str(configuration_id).strip(),
+        display_name=f"folder:{folder_path.strip() or '<empty>'}",
+        folder_path=folder_path,
     )
 
 
@@ -674,6 +733,8 @@ def _configuration_from_prompt_node(
         return ssh_configuration_from_inputs(node_id, inputs)
     if class_type == R2_STORAGE_CONFIGURATION_NODE_ID:
         return r2_storage_configuration_from_inputs(node_id, inputs)
+    if class_type == SYNCHRONIZE_FOLDER_CONFIGURATION_NODE_ID:
+        return synchronized_folder_configuration_from_inputs(node_id, inputs)
     raise ValueError(
         f"Remote configurator source node {node_id!r} has unsupported type "
         f"{class_type!r}."
@@ -726,7 +787,9 @@ __all__ = [
     "R2_STORAGE_CONFIGURATION_NODE_ID",
     "R2StorageConfiguration",
     "SSH_REMOTE_CONFIGURATION_NODE_ID",
+    "SYNCHRONIZE_FOLDER_CONFIGURATION_NODE_ID",
     "SshConfiguration",
+    "SynchronizeFolder",
     "StorageBackingConfigurationNode",
     "VAST_REMOTE_CONFIGURATION_NODE_ID",
     "VastConfiguration",
@@ -736,5 +799,6 @@ __all__ = [
     "modal_cooldown_policy_from_inputs",
     "r2_storage_configuration_from_inputs",
     "ssh_configuration_from_inputs",
+    "synchronized_folder_configuration_from_inputs",
     "vast_configuration_from_inputs",
 ]
