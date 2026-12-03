@@ -75,6 +75,20 @@ logger = logging.getLogger(__name__)
 
 _REMOTE_TOGGLE_WIDGET_NAME = "Run Remotely"
 _LEGACY_REMOTE_TOGGLE_WIDGET_NAME = "Run on Modal"
+# Scalar primitive nodes are widget-only constants: they take no linked inputs and
+# their STRING/INT/FLOAT/BOOLEAN outputs cross a remote boundary as plain values, so
+# running one remotely only buys a container for a constant. Keep in sync with
+# LOCAL_ONLY_PRIMITIVE_NODE_IDS in web/modal_toggle.js.
+LOCAL_ONLY_PRIMITIVE_NODE_IDS = frozenset(
+    {
+        "PrimitiveBoolean",
+        "PrimitiveFloat",
+        "PrimitiveInt",
+        "PrimitiveString",
+        "PrimitiveStringMultiline",
+    }
+)
+LOCAL_ONLY_NODE_IDS = LOCAL_ONLY_PREVIEW_NODE_IDS | LOCAL_ONLY_PRIMITIVE_NODE_IDS
 _LOCAL_ONLY_REMOTE_CLASS_TYPES = frozenset(
     {
         "ModalEndpointChat",
@@ -84,7 +98,7 @@ _LOCAL_ONLY_REMOTE_CLASS_TYPES = frozenset(
         MODAL_LOCAL_BRIDGE_MATERIALIZER_NODE_ID,
         MODAL_MAP_INPUT_NODE_ID,
         MODAL_PARALLEL_LOCAL_PASSTHROUGH_NODE_ID,
-        *LOCAL_ONLY_PREVIEW_NODE_IDS,
+        *LOCAL_ONLY_NODE_IDS,
     }
 )
 _TRANSPORTABLE_OUTPUT_TYPES = frozenset(
@@ -210,7 +224,7 @@ def requested_remote_node_ids(
     """Return explicit remote markers or every eligible node for auto placement."""
     preferences = WorkflowExecutionPreferences.from_workflow(workflow)
     if not preferences.auto_place:
-        return without_local_only_preview_nodes(
+        return without_local_only_nodes(
             prompt,
             extract_remote_node_ids(
                 dict(workflow) if workflow is not None else None,
@@ -235,23 +249,23 @@ def requested_remote_node_ids(
     return selected_node_ids
 
 
-def without_local_only_preview_nodes(
+def without_local_only_nodes(
     prompt: Mapping[str, Any],
     remote_node_ids: set[str],
 ) -> set[str]:
-    """Drop preview-only nodes, which always run locally even inside remote subgraphs."""
-    preview_node_ids = {
+    """Drop preview and primitive nodes, which always run locally even inside remote subgraphs."""
+    local_only_node_ids = {
         node_id
         for node_id in remote_node_ids
         if isinstance(prompt_node := prompt.get(node_id), Mapping)
-        and str(prompt_node.get("class_type") or "") in LOCAL_ONLY_PREVIEW_NODE_IDS
+        and str(prompt_node.get("class_type") or "") in LOCAL_ONLY_NODE_IDS
     }
-    if preview_node_ids:
+    if local_only_node_ids:
         logger.info(
-            "Keeping preview-only nodes local despite remote markers: %s.",
-            sorted(preview_node_ids),
+            "Keeping preview and primitive nodes local despite remote markers: %s.",
+            sorted(local_only_node_ids),
         )
-    return remote_node_ids - preview_node_ids
+    return remote_node_ids - local_only_node_ids
 
 
 def _workflow_node_remote_enabled(node: Mapping[str, Any], marker: str) -> bool:
@@ -1503,7 +1517,7 @@ def analyze_remote_node_selection(
         for seed_workflow_node_path in seed_workflow_node_paths
         if str(seed_workflow_node_path)
     }
-    current_remote_node_ids = without_local_only_preview_nodes(
+    current_remote_node_ids = without_local_only_nodes(
         prompt,
         extract_remote_node_ids(workflow, resolved_settings, prompt_node_ids),
     )
@@ -1520,7 +1534,7 @@ def analyze_remote_node_selection(
         prompt_node_ids,
         workflow_path_to_prompt_node_ids,
     )
-    initial_remote_node_ids = current_remote_node_ids | without_local_only_preview_nodes(
+    initial_remote_node_ids = current_remote_node_ids | without_local_only_nodes(
         prompt, requested_node_ids
     )
     (

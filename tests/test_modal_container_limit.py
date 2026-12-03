@@ -139,3 +139,37 @@ def test_remote_engine_calls_share_one_slot_budget(
         thread.join(timeout=10)
 
     assert peak == 2
+
+
+def test_optional_slot_is_skipped_when_every_slot_is_busy(limit_module: Any) -> None:
+    """Warmups and keepalives must not push busy calls past the instance count."""
+    limiter = limit_module.ModalContainerSlotLimiter()
+
+    with limiter.slot("app-a", 2), limiter.slot("app-a", 2):
+        with limiter.optional_slot("app-a", 2, label="warmup") as acquired:
+            assert acquired is False
+            assert limiter.in_flight("app-a") == 2
+    assert limiter.in_flight("app-a") == 0
+
+
+def test_optional_slot_holds_a_free_slot_until_it_finishes(limit_module: Any) -> None:
+    """An optional call that runs counts against the limit like any other call."""
+    limiter = limit_module.ModalContainerSlotLimiter()
+
+    with limiter.slot("app-a", 2):
+        with limiter.optional_slot("app-a", 2, label="warmup") as acquired:
+            assert acquired is True
+            assert limiter.in_flight("app-a") == 2
+            with limiter.optional_slot("app-a", 2, label="keepalive") as second:
+                assert second is False
+        assert limiter.in_flight("app-a") == 1
+    assert limiter.in_flight("app-a") == 0
+
+
+def test_optional_slot_without_capacity_always_runs(limit_module: Any) -> None:
+    """A missing instance count must not skip optional calls."""
+    limiter = limit_module.ModalContainerSlotLimiter()
+
+    with limiter.optional_slot("app-a", None) as acquired:
+        assert acquired is True
+    assert limiter.in_flight("app-a") == 0

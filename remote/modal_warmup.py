@@ -24,6 +24,7 @@ from ..settings import (
     modal_deployment_payload_fields,
 )
 from .local_execution import _is_link, _resolve_required_subgraph_nodes
+from .modal_container_limit import MODAL_CONTAINER_SLOTS
 from .modal_deployment import (
     ModalRemoteInvocationError,
     _auto_deploy_modal_app,
@@ -684,16 +685,24 @@ def _invoke_remote_engine_warmup(
             warmup_request.get("component_id"),
         )
         return None
-    started_at = time.perf_counter()
-    if hasattr(warmup_method, "remote"):
-        result = warmup_method.remote(warmup_request)
-    else:
-        result = warmup_method(warmup_request)
-    _record_snapshot_warmup_measurement(
-        warmup_request,
-        time.perf_counter() - started_at,
-    )
-    return result
+    settings = _settings_for_payload(warmup_request)
+    with MODAL_CONTAINER_SLOTS.optional_slot(
+        modal_deployment_app_name(settings),
+        settings.max_containers,
+        label=str(warmup_request.get("component_id")),
+    ) as acquired:
+        if not acquired:
+            return None
+        started_at = time.perf_counter()
+        if hasattr(warmup_method, "remote"):
+            result = warmup_method.remote(warmup_request)
+        else:
+            result = warmup_method(warmup_request)
+        _record_snapshot_warmup_measurement(
+            warmup_request,
+            time.perf_counter() - started_at,
+        )
+        return result
 
 
 def _invoke_remote_engine_warmup_with_recovery(
@@ -1240,7 +1249,15 @@ def _invoke_remote_local_gap_keepalive(payload: dict[str, Any]) -> Any:
         raise ModalRemoteInvocationError(
             "The deployed RemoteEngine does not expose keepalive_for_local_gap."
         )
-    return _call_modal_method(keepalive_method, payload)
+    settings = _settings_for_payload(payload)
+    with MODAL_CONTAINER_SLOTS.optional_slot(
+        modal_deployment_app_name(settings),
+        settings.max_containers,
+        label=str(payload.get("component_id")),
+    ) as acquired:
+        if not acquired:
+            return None
+        return _call_modal_method(keepalive_method, payload)
 
 
 def _run_local_gap_keepalive(

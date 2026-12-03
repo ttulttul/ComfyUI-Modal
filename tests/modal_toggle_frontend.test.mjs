@@ -187,7 +187,7 @@ const transformedSource = `${[
   "  stampModalGpuOnWorkflow,",
   "  installModalContextMenu,",
   "  isEligibleNodeDef,",
-  "  isLocalOnlyPreviewNode,",
+  "  isLocalOnlyNode,",
   "  MODAL_GPU_TYPES,",
   "  REMOTE_LOCATION_ICON_SOURCES,",
   "  clearPromptRemoteStates,",
@@ -2246,6 +2246,29 @@ for (const previewClass of [
   assert.equal(previewNode.properties.is_modal_remote, false, `${previewClass} stale flag is cleared`);
   modalToggle.setRemoteFlag(previewNode, true);
   assert.equal(previewNode.properties.is_modal_remote, false, `${previewClass} quietly stays local`);
+}
+// Scalar primitives are constants: they also stay local with no remote toggle.
+for (const primitiveClass of [
+  "PrimitiveBoolean",
+  "PrimitiveFloat",
+  "PrimitiveInt",
+  "PrimitiveString",
+  "PrimitiveStringMultiline",
+]) {
+  assert.equal(modalToggle.isEligibleNodeDef({ name: primitiveClass }), false, primitiveClass);
+  const primitiveNode = {
+    id: `primitive-${primitiveClass}`,
+    comfyClass: primitiveClass,
+    properties: { is_modal_remote: true },
+    addWidget() {
+      throw new Error(`${primitiveClass} must not get a remote toggle`);
+    },
+  };
+  modalToggle.decorateNode(primitiveNode);
+  assert.equal(primitiveNode.properties.is_modal_remote, false, `${primitiveClass} stale flag is cleared`);
+  modalToggle.setRemoteFlag(primitiveNode, true);
+  assert.equal(primitiveNode.properties.is_modal_remote, false, `${primitiveClass} quietly stays local`);
+  assert.equal(modalToggle.isLocalOnlyNode(primitiveNode), true);
 }
 assert.equal(modalToggle.isEligibleNodeDef({ name: "KSampler" }), true);
 

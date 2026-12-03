@@ -48,6 +48,15 @@ const LOCAL_ONLY_PREVIEW_NODE_IDS = new Set([
   "PreviewGaussianSplat",
   "PreviewPointCloud",
 ]);
+// Scalar primitives are constants, so they always run locally too.
+// Keep in sync with LOCAL_ONLY_PRIMITIVE_NODE_IDS in remote_graph_analysis.py.
+const LOCAL_ONLY_PRIMITIVE_NODE_IDS = new Set([
+  "PrimitiveBoolean",
+  "PrimitiveFloat",
+  "PrimitiveInt",
+  "PrimitiveString",
+  "PrimitiveStringMultiline",
+]);
 const WORKFLOW_MODAL_CONFIG_KEY = "comfy_modal";
 const WORKFLOW_MODAL_GPU_KEY = "gpu";
 const WORKFLOW_REMOTE_CONFIG_KEY = "remote_execution";
@@ -203,17 +212,22 @@ function isEligibleClassType(classType) {
     Boolean(name) &&
     !name.startsWith(INTERNAL_NODE_PREFIX) &&
     !LOCAL_MODAL_NODE_IDS.has(name) &&
-    !LOCAL_ONLY_PREVIEW_NODE_IDS.has(name)
+    !LOCAL_ONLY_PREVIEW_NODE_IDS.has(name) &&
+    !LOCAL_ONLY_PRIMITIVE_NODE_IDS.has(name)
   );
 }
 
 /**
- * Return whether a node is a preview-only node that must always run locally.
+ * Return whether a node is a preview or primitive node that must always run locally.
  * @param {LGraphNode} node
  * @returns {boolean}
  */
-function isLocalOnlyPreviewNode(node) {
-  return LOCAL_ONLY_PREVIEW_NODE_IDS.has(String(node?.comfyClass ?? node?.type ?? ""));
+function isLocalOnlyNode(node) {
+  const classType = String(node?.comfyClass ?? node?.type ?? "");
+  return (
+    LOCAL_ONLY_PREVIEW_NODE_IDS.has(classType) ||
+    LOCAL_ONLY_PRIMITIVE_NODE_IDS.has(classType)
+  );
 }
 
 /**
@@ -5654,14 +5668,14 @@ function setRemoteFlag(node, value) {
 }
 
 /**
- * Store one node's remote flag without redrawing; preview-only nodes always stay local.
+ * Store one node's remote flag without redrawing; preview and primitive nodes always stay local.
  * @param {LGraphNode} node
  * @param {boolean} value
  * @returns {boolean} the flag actually stored
  */
 function applyRemoteFlag(node, value) {
   node.properties ||= {};
-  const enabled = Boolean(value) && !isLocalOnlyPreviewNode(node);
+  const enabled = Boolean(value) && !isLocalOnlyNode(node);
   node.properties[REMOTE_PROPERTY] = enabled;
   if (node.__modalToggleWidget) {
     node.__modalToggleWidget.value = enabled;
@@ -6705,7 +6719,7 @@ function installNodeDecorationHooks(node) {
  */
 function decorateNode(node) {
   installNodeDecorationHooks(node);
-  if (isLocalOnlyPreviewNode(node) && node.properties?.[REMOTE_PROPERTY]) {
+  if (isLocalOnlyNode(node) && node.properties?.[REMOTE_PROPERTY]) {
     node.properties[REMOTE_PROPERTY] = false;
   }
   if (!isEligibleNode(node) || node.__modalToggleInjected) {

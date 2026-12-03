@@ -423,3 +423,51 @@ def test_requested_remote_node_ids_keeps_preview_nodes_inside_remote_subgraph_lo
         workflow=workflow,
         settings=settings,
     ) == {"695:686"}
+
+
+def test_requested_remote_node_ids_keeps_primitive_nodes_local(
+    remote_graph_analysis_module: Any,
+    settings_module: Any,
+) -> None:
+    """Scalar primitive constants stay local even when marked or auto-placed remote."""
+    settings = settings_module.ModalSyncSettings(
+        app_name="app",
+        auto_deploy=True,
+        allow_ephemeral_fallback=False,
+        enable_memory_snapshot=True,
+        enable_gpu_memory_snapshot=False,
+        execution_mode="local",
+        sync_custom_nodes=False,
+        volume_name="volume",
+        route_path="/modal/queue_prompt",
+        marker_property="is_modal_remote",
+        local_storage_root=Path("/tmp/storage"),
+        remote_storage_root="/storage",
+        custom_nodes_archive_name="custom_nodes_bundle.zip",
+        comfyui_root=None,
+        custom_nodes_dir=Path("/tmp/custom_nodes"),
+    )
+    primitive_classes = sorted(remote_graph_analysis_module.LOCAL_ONLY_PRIMITIVE_NODE_IDS)
+    assert primitive_classes == [
+        "PrimitiveBoolean",
+        "PrimitiveFloat",
+        "PrimitiveInt",
+        "PrimitiveString",
+        "PrimitiveStringMultiline",
+    ]
+    prompt = {"1": {"class_type": "KSampler", "inputs": {}}}
+    workflow_nodes = [{"id": 1, "properties": {"is_modal_remote": True}}]
+    for index, class_type in enumerate(primitive_classes, start=2):
+        prompt[str(index)] = {"class_type": class_type, "inputs": {"value": 1}}
+        workflow_nodes.append({"id": index, "properties": {"is_modal_remote": True}})
+
+    assert remote_graph_analysis_module.requested_remote_node_ids(
+        prompt=prompt,
+        workflow={"nodes": workflow_nodes},
+        settings=settings,
+    ) == {"1"}
+    assert remote_graph_analysis_module.requested_remote_node_ids(
+        prompt=prompt,
+        workflow={"nodes": workflow_nodes, "extra": {"remote_execution": {"auto_place": True}}},
+        settings=settings,
+    ) == {"1"}

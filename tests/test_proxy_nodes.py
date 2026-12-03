@@ -1687,3 +1687,54 @@ def test_local_remote_app_coerces_primitive_widget_literals_before_execution(
 
     outputs = serialization_module.deserialize_node_outputs(payload)
     assert outputs == (18, 5.0, True, "7")
+
+
+def test_warmups_and_keepalives_skip_when_every_container_slot_is_busy(
+    remote_modal_app_module: Any,
+    modal_warmup_module: Any,
+    monkeypatch: Any,
+) -> None:
+    """Optional Modal calls must never start a container beyond instance_count."""
+    calls: list[str] = []
+
+    class FakeMethod:
+        """Record each optional Modal call that actually reaches Modal."""
+
+        def __init__(self, name: str) -> None:
+            """Remember which optional call this handle represents."""
+            self.name = name
+
+        def remote(self, payload: dict[str, Any]) -> dict[str, Any]:
+            """Record one remote invocation."""
+            calls.append(self.name)
+            return payload
+
+    engine = types.SimpleNamespace(
+        warmup_for_request=FakeMethod("warmup"),
+        keepalive_for_local_gap=FakeMethod("keepalive"),
+    )
+    monkeypatch.setenv("COMFY_MODAL_MAX_CONTAINERS", "1")
+    monkeypatch.setattr(
+        modal_warmup_module, "_lookup_deployed_remote_engine", lambda _payload: engine
+    )
+    monkeypatch.setattr(
+        modal_warmup_module, "_record_snapshot_warmup_measurement", lambda *_args: None
+    )
+    remote_modal_app_module.get_settings.cache_clear()
+    payload = {"component_id": "component-1", "prompt_id": "prompt-1"}
+    settings = modal_warmup_module._settings_for_payload(payload)
+    app_name = modal_warmup_module.modal_deployment_app_name(settings)
+    slots = modal_warmup_module.MODAL_CONTAINER_SLOTS
+    try:
+        assert settings.max_containers == 1
+        with slots.slot(app_name, settings.max_containers, label="busy-call"):
+            assert modal_warmup_module._invoke_remote_engine_warmup(engine, payload) is None
+            assert modal_warmup_module._invoke_remote_local_gap_keepalive(payload) is None
+        assert calls == []
+
+        assert modal_warmup_module._invoke_remote_engine_warmup(engine, payload) == payload
+        assert modal_warmup_module._invoke_remote_local_gap_keepalive(payload) == payload
+        assert calls == ["warmup", "keepalive"]
+        assert slots.in_flight(app_name) == 0
+    finally:
+        remote_modal_app_module.get_settings.cache_clear()

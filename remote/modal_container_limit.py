@@ -84,6 +84,54 @@ class ModalContainerSlotLimiter:
                 self._in_flight.pop(app_name, None)
             self._condition.notify_all()
 
+    def _try_acquire(self, app_name: str, capacity: int, label: str) -> bool:
+        """Take a free slot without waiting; return whether one was taken."""
+        with self._condition:
+            in_flight = self._in_flight.get(app_name, 0)
+            if in_flight >= capacity:
+                logger.info(
+                    "Skipping optional Modal call app=%s call=%s because all %d container slots are busy.",
+                    app_name,
+                    label,
+                    capacity,
+                )
+                return False
+            self._in_flight[app_name] = in_flight + 1
+            logger.debug(
+                "Acquired optional Modal container slot app=%s call=%s in_flight=%d capacity=%d.",
+                app_name,
+                label,
+                in_flight + 1,
+                capacity,
+            )
+            return True
+
+    @contextmanager
+    def optional_slot(
+        self,
+        app_name: str,
+        capacity: int | None,
+        *,
+        label: str = "",
+    ) -> Iterator[bool]:
+        """Hold a slot for an optional call (warmup or keepalive) only if one is free.
+
+        Yields False when every slot is busy so the caller can skip the call:
+        busy containers are already warm, and starting another would exceed
+        the configured instance count.
+        """
+        if capacity is None:
+            yield True
+            return
+        if capacity <= 0:
+            raise ValueError("Modal container slot capacity must be positive.")
+        acquired = self._try_acquire(app_name, capacity, label)
+        try:
+            yield acquired
+        finally:
+            if acquired:
+                self._release(app_name)
+
     @contextmanager
     def slot(
         self,
