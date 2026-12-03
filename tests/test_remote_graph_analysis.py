@@ -610,3 +610,130 @@ def test_boundary_source_signature_changes_with_upstream_prompt_structure(
     assert first_signature == second_signature
     assert changed_signature != first_signature
 
+
+
+class _DatasetLoader:
+    """Node double that declares a list output, like LoadImageDataSetFromFolder."""
+
+    RETURN_TYPES = ("IMAGE",)
+    OUTPUT_IS_LIST = (True,)
+
+
+class _PassThrough:
+    """Node double with a plain output, like the Modal Map Input marker."""
+
+    RETURN_TYPES = ("*",)
+
+
+class _WholeListReducer:
+    """Node double that consumes whole lists and returns one value."""
+
+    RETURN_TYPES = ("IMAGE",)
+    INPUT_IS_LIST = True
+
+
+_RUNTIME_LIST_NODES = SimpleNamespace(
+    NODE_CLASS_MAPPINGS={
+        "DatasetLoader": _DatasetLoader,
+        "PassThrough": _PassThrough,
+        "WholeListReducer": _WholeListReducer,
+    }
+)
+
+
+def test_runtime_list_propagates_through_plain_output_markers(
+    remote_graph_analysis_module: Any,
+) -> None:
+    """A Modal Map Input fed by a list loader yields a ComfyUI list at runtime."""
+    prompt = {
+        "1": {"class_type": "DatasetLoader", "inputs": {}},
+        "2": {"class_type": "PassThrough", "inputs": {"value": ["1", 0]}},
+        "3": {"class_type": "PassThrough", "inputs": {"value": ["2", 0]}},
+    }
+
+    assert remote_graph_analysis_module._output_yields_runtime_list(
+        prompt=prompt,
+        node_id="3",
+        output_index=0,
+        nodes_module=_RUNTIME_LIST_NODES,
+    ) is True
+
+
+def test_runtime_list_stops_at_whole_list_consumers_and_plain_sources(
+    remote_graph_analysis_module: Any,
+) -> None:
+    """INPUT_IS_LIST reducers and list-free chains yield ordinary values."""
+    prompt = {
+        "1": {"class_type": "DatasetLoader", "inputs": {}},
+        "2": {"class_type": "WholeListReducer", "inputs": {"images": ["1", 0]}},
+        "3": {"class_type": "PassThrough", "inputs": {"value": ["2", 0]}},
+        "4": {"class_type": "PassThrough", "inputs": {"value": "literal"}},
+        "5": {"class_type": "PassThrough", "inputs": {"value": ["6", 0]}},
+        "6": {"class_type": "PassThrough", "inputs": {"value": ["5", 0]}},
+    }
+
+    for node_id in ("3", "4", "5"):
+        assert remote_graph_analysis_module._output_yields_runtime_list(
+            prompt=prompt,
+            node_id=node_id,
+            output_index=0,
+            nodes_module=_RUNTIME_LIST_NODES,
+        ) is False
+
+
+def test_map_input_driven_outputs_become_scheduler_lists(
+    component_planning_module: Any,
+) -> None:
+    """Outputs driven only by a Modal Map Input list must be list outputs.
+
+    Regression: a BetterGrok caption downstream of a Modal Map Input (but not
+    of NextSeeds) was joined into one list value, so SaveImageTextDataSetToFolder
+    received ``[[caption, ...]]`` and failed with "write() argument must be str".
+    """
+    BoundaryInputSpec = component_planning_module.BoundaryInputSpec
+    BoundaryOutputSpec = component_planning_module.BoundaryOutputSpec
+    InputTarget = component_planning_module.InputTarget
+    LinkedOutputRef = component_planning_module.LinkedOutputRef
+
+    original_prompt = {
+        "1": {"class_type": "DatasetLoader", "inputs": {}},
+        "2": {"class_type": "PassThrough", "inputs": {"value": ["1", 0]}},
+        "10": {"class_type": "PassThrough", "inputs": {"value": ["2", 0]}},
+        "11": {"class_type": "PassThrough", "inputs": {"value": ["10", 0]}},
+        "12": {"class_type": "PassThrough", "inputs": {"value": "static"}},
+    }
+    component = SimpleNamespace(
+        representative_node_id="10",
+        node_ids=("10", "11", "12"),
+        boundary_inputs=(
+            BoundaryInputSpec(
+                proxy_input_name="remote_input_0",
+                source=LinkedOutputRef(node_id="2", output_index=0),
+                io_type="*",
+                targets=[InputTarget(node_id="10", input_name="value")],
+            ),
+        ),
+        boundary_outputs=(
+            BoundaryOutputSpec(
+                proxy_output_name="caption",
+                source=LinkedOutputRef(node_id="11", output_index=0),
+                io_type="STRING",
+                is_list=False,
+            ),
+            BoundaryOutputSpec(
+                proxy_output_name="static",
+                source=LinkedOutputRef(node_id="12", output_index=0),
+                io_type="STRING",
+                is_list=False,
+            ),
+        ),
+    )
+
+    sources = component_planning_module._implicitly_mapped_boundary_output_sources(
+        component=component,
+        original_prompt=original_prompt,
+        rewritten_prompt=original_prompt,
+        nodes_module=_RUNTIME_LIST_NODES,
+    )
+
+    assert sources == {LinkedOutputRef(node_id="11", output_index=0)}
