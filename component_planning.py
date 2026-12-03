@@ -27,6 +27,7 @@ if __package__:
         _normalize_output_metadata,
         _remote_component_partition_groups,
         _remote_output_io_type,
+        _output_yields_runtime_list,
         _remote_output_is_list,
     )
     from .remote_plan_types import (
@@ -58,6 +59,7 @@ else:  # pragma: no cover - flat import inside the Modal container.
         _normalize_output_metadata,
         _remote_component_partition_groups,
         _remote_output_io_type,
+        _output_yields_runtime_list,
         _remote_output_is_list,
     )
     from remote_plan_types import (
@@ -1296,7 +1298,7 @@ def _implicitly_mapped_boundary_output_sources(
             )
             if not _is_link(current_input_value):
                 continue
-            if not _remote_output_is_list(
+            if not _output_yields_runtime_list(
                 prompt=rewritten_prompt,
                 node_id=str(current_input_value[0]),
                 output_index=int(current_input_value[1]),

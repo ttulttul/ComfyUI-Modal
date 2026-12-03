@@ -649,6 +649,47 @@ def _remote_output_is_list(
     return bool(output_is_list[output_index])
 
 
+def _output_yields_runtime_list(
+    *,
+    prompt: dict[str, Any],
+    node_id: str,
+    output_index: int,
+    nodes_module: Any,
+    visiting: frozenset[str] = frozenset(),
+) -> bool:
+    """Return whether ComfyUI will deliver one node output as a scheduler list.
+
+    ComfyUI runs a node once per list item when any linked input is a list and
+    the node does not consume whole lists, so its outputs become lists too even
+    without ``OUTPUT_IS_LIST``. A Modal Map Input fed by a dataset loader is the
+    common case: the marker declares a plain output but passes a list through.
+    """
+    if _remote_output_is_list(
+        prompt=prompt,
+        node_id=node_id,
+        output_index=output_index,
+        nodes_module=nodes_module,
+    ):
+        return True
+    prompt_node = prompt.get(node_id)
+    if not isinstance(prompt_node, Mapping) or node_id in visiting:
+        return False
+    if _node_consumes_whole_lists(prompt, node_id, nodes_module):
+        return False
+    upstream_visiting = visiting | {node_id}
+    return any(
+        _output_yields_runtime_list(
+            prompt=prompt,
+            node_id=str(input_value[0]),
+            output_index=int(input_value[1]),
+            nodes_module=nodes_module,
+            visiting=upstream_visiting,
+        )
+        for input_value in (prompt_node.get("inputs") or {}).values()
+        if _is_link(input_value)
+    )
+
+
 def _remote_group_dependency_edges(
     prompt: Mapping[str, Any],
     remote_node_ids: set[str],
