@@ -178,7 +178,7 @@ When the run finishes, the image is downloaded into the local `output/` director
 `instance_count` caps the GPU containers one Modal Configuration keeps busy. It is enforced on the ComfyUI host for each call and is not part of the deployed app, so workflows with different counts share one app per GPU type and changing the count never redeploys it. Two mechanisms work together:
 
 - **One container pool per workflow.** Modal gives each distinct `RemoteEngine` parameter set (loader snapshot profile, snapshot mode, pool) its own containers. Remote components that load no models, such as a remote Save Image, therefore inherit the workflow's loader snapshot profile and run in the same containers as the samplers, instead of opening a second pool.
-- **A host-side slot limit.** Every Modal call from ComfyUI holds one of `instance_count` slots for its deployed app while it runs. Mapped components that run side by side share those slots, so busy containers never exceed the limit, even when a workflow mixes several loader profiles. In that mixed case, idle containers from an earlier profile can stay warm until their cooldown ends; the planner logs a warning when this can happen. Proactive warmups are clamped to the same count.
+- **A host-side slot limit.** Every Modal call from ComfyUI holds one of `instance_count` slots for its deployed app while it runs. Mapped components that run side by side share those slots, so busy containers never exceed the limit, even when a workflow mixes several loader profiles. In that mixed case, idle containers from an earlier profile can stay warm until their cooldown ends; the planner logs a warning when this can happen. Warmups, speculative prewarms and local-gap keepalive pings count against the same slots, but never wait for one: when every slot is busy they are skipped, because the busy containers are already warm and another call would start an extra container.
 
 #### Cooldowns
 
@@ -312,7 +312,7 @@ The toggle stores `properties.is_modal_remote = true` in workflow metadata; the 
 
 Turning on a subgraph node's own `Run Remotely` toggle immediately turns it on for every eligible node inside that subgraph, including nested subgraphs. Afterwards you can turn individual inner nodes back off. Turning the subgraph's toggle off leaves the inner toggles as they are.
 
-Preview-only nodes always run locally and have no `Run Remotely` toggle: `Remote Progressive Preview`, `Preview Image`, `Preview Mask`, `Preview Audio`, `Preview as Text`, and the 3D, splat and point-cloud previews. They stay local even inside a remote-toggled subgraph, and a stale `is_modal_remote` flag saved on one of them is ignored.
+Preview-only nodes always run locally and have no `Run Remotely` toggle: `Remote Progressive Preview`, `Preview Image`, `Preview Mask`, `Preview Audio`, `Preview as Text`, and the 3D, splat and point-cloud previews. They stay local even inside a remote-toggled subgraph, and a stale `is_modal_remote` flag saved on one of them is ignored. The scalar primitive constants (`Primitive String`, `Primitive String (Multiline)`, `Int`, `Float` and `Boolean`) follow the same rule: they take no linked inputs, so their values simply cross into the remote component instead of each occupying a container.
 
 The node context menu includes a `Modal` submenu for bulk operations: a `GPU` submenu for the workflow's Modal GPU target, `Enable on Upstream Nodes` (which asks the backend which upstream nodes must join the remote region to keep the boundary transportable), and `Enable`/`Disable All Nodes`.
 
