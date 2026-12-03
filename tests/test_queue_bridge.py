@@ -327,12 +327,19 @@ def test_queue_bridge_releases_r2_writeback_reservations(
         "finish_r2_writeback_prompt",
         released.append,
     )
+    stopped_keepalive_prompts: list[str] = []
+    monkeypatch.setattr(
+        queue_bridge_module,
+        "_stop_prompt_local_gap_keepalives",
+        stopped_keepalive_prompts.append,
+    )
     prompt_queue = FakePromptQueue()
     queue_bridge_module._install_modal_interrupt_queue_bridge(
         SimpleNamespace(prompt_queue=prompt_queue)
     )
 
     prompt_queue.task_done(7, {})
+    assert stopped_keepalive_prompts == ["prompt-running"]
     assert prompt_queue.delete_queue_item(
         lambda item: item[1] == "prompt-delete"
     ) is True

@@ -1031,6 +1031,95 @@ def test_local_gap_keepalive_is_bounded_and_stopped_by_next_remote_component(
         with modal_warmup_module._LOCAL_GAP_KEEPALIVES_LOCK:
             modal_warmup_module._LOCAL_GAP_KEEPALIVES.clear()
 
+def test_prompt_end_stops_local_gap_keepalives_and_blocks_late_restarts(
+    remote_modal_app_module: Any,
+    modal_warmup_module: Any,
+    monkeypatch: Any,
+) -> None:
+    """A finished or interrupted prompt must not keep pinging its Modal pool."""
+    submitted_stop_events: list[Any] = []
+
+    class FakeExecutor:
+        """Executor double that captures but does not run the keepalive loop."""
+
+        def submit(self, _fn: Any, *args: Any) -> Future[Any]:
+            """Record one keepalive stop event and return a pending future."""
+            submitted_stop_events.append(args[1])
+            return Future()
+
+    monkeypatch.setenv("COMFY_MODAL_EXECUTION_MODE", "remote")
+    monkeypatch.setattr(remote_modal_app_module, "modal", object())
+    monkeypatch.setattr(modal_warmup_module, "modal", object())
+    monkeypatch.setattr(
+        modal_warmup_module,
+        "_REMOTE_MODAL_KEEPALIVE_EXECUTOR",
+        FakeExecutor(),
+    )
+    remote_modal_app_module.get_settings.cache_clear()
+    with modal_warmup_module._LOCAL_GAP_KEEPALIVES_LOCK:
+        modal_warmup_module._LOCAL_GAP_KEEPALIVES.clear()
+        modal_warmup_module._FINISHED_KEEPALIVE_PROMPT_IDS.clear()
+
+    def producer_payload(prompt_id: str, component_id: str) -> dict[str, Any]:
+        """Build one keepalive-producing remote component payload."""
+        return {
+            "prompt_id": prompt_id,
+            "component_id": component_id,
+            "execution_provider": "modal",
+            "execution_environment_id": "modal:B200+",
+            "keepalive_after_remote_component": True,
+        }
+
+    try:
+        assert modal_warmup_module._start_local_gap_keepalive(
+            producer_payload("prompt-ended", "728:714::item:2")
+        ) is True
+        assert modal_warmup_module._start_local_gap_keepalive(
+            producer_payload("prompt-other", "728:709::item:0")
+        ) is True
+        ended_stop_event, other_stop_event = submitted_stop_events
+
+        assert modal_warmup_module.stop_local_gap_keepalives_for_prompt(
+            "prompt-ended",
+            reason="test_prompt_finished",
+        ) == 1
+        assert ended_stop_event.is_set() is True
+        assert other_stop_event.is_set() is False
+
+        assert modal_warmup_module._start_local_gap_keepalive(
+            producer_payload("prompt-ended", "728:714::item:0")
+        ) is False
+        assert len(submitted_stop_events) == 2
+    finally:
+        remote_modal_app_module.get_settings.cache_clear()
+        with modal_warmup_module._LOCAL_GAP_KEEPALIVES_LOCK:
+            modal_warmup_module._LOCAL_GAP_KEEPALIVES.clear()
+            modal_warmup_module._FINISHED_KEEPALIVE_PROMPT_IDS.clear()
+
+
+def test_finished_keepalive_prompt_ids_are_bounded(
+    modal_warmup_module: Any,
+    monkeypatch: Any,
+) -> None:
+    """The terminated-prompt guard should not grow without bound."""
+    monkeypatch.setattr(modal_warmup_module, "_FINISHED_KEEPALIVE_PROMPT_LIMIT", 2)
+    with modal_warmup_module._LOCAL_GAP_KEEPALIVES_LOCK:
+        modal_warmup_module._FINISHED_KEEPALIVE_PROMPT_IDS.clear()
+    try:
+        for prompt_id in ("prompt-1", "prompt-2", "prompt-3"):
+            modal_warmup_module.stop_local_gap_keepalives_for_prompt(
+                prompt_id,
+                reason="test",
+            )
+        assert list(modal_warmup_module._FINISHED_KEEPALIVE_PROMPT_IDS) == [
+            "prompt-2",
+            "prompt-3",
+        ]
+    finally:
+        with modal_warmup_module._LOCAL_GAP_KEEPALIVES_LOCK:
+            modal_warmup_module._FINISHED_KEEPALIVE_PROMPT_IDS.clear()
+
+
 def test_register_exact_component_parallelism_refines_prompt_target(
     remote_modal_app_module: Any,
     modal_warmup_module: Any,
