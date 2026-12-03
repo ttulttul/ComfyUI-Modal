@@ -1128,12 +1128,12 @@ def test_lookup_deployed_remote_engine_uses_workflow_gpu_app_identity(
     }
     assert observed_lookups == [("comfy-modal-sync-gpu-b300", "RemoteEngine")]
 
-def test_lookup_deployed_remote_engine_extends_local_gap_pool_scaledown(
+def test_lookup_deployed_remote_engine_keeps_deployed_scaledown_for_local_gap_pool(
     remote_modal_app_module: Any,
     modal_deployment_module: Any,
     monkeypatch: Any,
 ) -> None:
-    """Sandwiched local work should use a longer independently autoscaled Modal pool."""
+    """Without a workflow cooldown, local-gap pools keep the deployed scaledown window."""
     observed_options: list[dict[str, Any]] = []
     observed_kwargs: list[dict[str, Any]] = []
 
@@ -1174,7 +1174,7 @@ def test_lookup_deployed_remote_engine_extends_local_gap_pool_scaledown(
         }
     )
 
-    assert observed_options == [{"scaledown_window": 900}]
+    assert observed_options == []
     assert observed_kwargs == [result]
     assert result["worker_affinity_key"] == "worker-pool:comfy"
 
@@ -1346,12 +1346,12 @@ def test_lookup_deployed_remote_engine_keeps_deployed_cooldown_without_policy(
     assert observed_options == []
 
 
-def test_lookup_deployed_remote_engine_local_gap_pool_never_shortens_keepalive(
+def test_lookup_deployed_remote_engine_local_gap_pool_uses_workflow_cooldown(
     remote_modal_app_module: Any,
     modal_deployment_module: Any,
     monkeypatch: Any,
 ) -> None:
-    """Local-gap pools keep at least the local keepalive even with a short cooldown."""
+    """Local-gap pools honor global_cooldown instead of the 900s keepalive budget."""
     observed_options = _install_option_recording_modal(
         remote_modal_app_module, modal_deployment_module, monkeypatch
     )
@@ -1365,7 +1365,7 @@ def test_lookup_deployed_remote_engine_local_gap_pool_never_shortens_keepalive(
         }
     )
 
-    assert observed_options == [{"scaledown_window": 900}]
+    assert observed_options == [{"scaledown_window": 45}]
 
 
 def test_lookup_deployed_remote_engine_passes_snapshot_profile_parameter_for_gpu_snapshots(

@@ -245,35 +245,26 @@ def _container_pool_key(worker_affinity_key: str) -> str:
 
 def _scaledown_window_override(
     payload: Mapping[str, Any],
-    settings: ModalSyncSettings,
     worker_affinity_key: str,
 ) -> int | None:
     """Return the per-call scaledown window, or None to keep the deployed default.
 
     A workflow cooldown policy gives the reserve cooldown only to the leading
-    slots of the prompt's reserve pool; local-gap pools are additionally held for
-    the local keepalive window.
+    slots of the prompt's reserve pool. Local-gap pools use the same cooldown:
+    the local-gap keepalive pulses hold them warm while local work runs, so a
+    longer floor would only keep idle GPUs alive after the prompt ends.
     """
     cooldown_policy = ModalCooldownPolicy.from_payload(payload)
-    scaledown_window: int | None = None
-    if cooldown_policy is not None:
-        worker_pool, slot_index = _affinity_key_worker(worker_affinity_key)
-        scaledown_window = cooldown_policy.scaledown_window_for_worker(
-            worker_pool=worker_pool,
-            slot_index=slot_index,
-            reserve_pool=str(
-                payload.get(MODAL_RESERVE_COOLDOWN_POOL_FIELD)
-                or MODAL_WORKER_POOL_MAPPED
-            ),
-        )
-    if bool(payload.get("remote_local_gap_pool")):
-        scaledown_window = max(
-            scaledown_window
-            if scaledown_window is not None
-            else int(settings.scaledown_window_seconds),
-            int(settings.local_gap_keepalive_seconds),
-        )
-    return scaledown_window
+    if cooldown_policy is None:
+        return None
+    worker_pool, slot_index = _affinity_key_worker(worker_affinity_key)
+    return cooldown_policy.scaledown_window_for_worker(
+        worker_pool=worker_pool,
+        slot_index=slot_index,
+        reserve_pool=str(
+            payload.get(MODAL_RESERVE_COOLDOWN_POOL_FIELD) or MODAL_WORKER_POOL_MAPPED
+        ),
+    )
 
 def _modal_lookup_error_types() -> tuple[type[BaseException], ...]:
     """Return Modal exception types that indicate lookup or hydration failure."""
@@ -438,9 +429,7 @@ def _lookup_deployed_remote_engine(
         gpu_snapshot_enabled,
     )
     remote_cls = modal.Cls.from_name(deployment_app_name, "RemoteEngine")
-    scaledown_window = _scaledown_window_override(
-        payload, settings, worker_affinity_key
-    )
+    scaledown_window = _scaledown_window_override(payload, worker_affinity_key)
     if scaledown_window is not None and hasattr(remote_cls, "with_options"):
         remote_cls = remote_cls.with_options(scaledown_window=scaledown_window)
         logger.info(

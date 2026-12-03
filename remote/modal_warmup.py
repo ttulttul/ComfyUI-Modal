@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 from contextlib import nullcontext
 import copy
@@ -51,6 +52,8 @@ _PROMPT_WARMUP_STATE_ORDER: queue.SimpleQueue[str] | None = None
 _PROMPT_WARMUP_STATE_CACHE_LIMIT = 256
 _LOCAL_GAP_KEEPALIVES_LOCK = threading.Lock()
 _LOCAL_GAP_KEEPALIVES: dict[tuple[str, int], "_LocalGapKeepaliveState"] = {}
+_FINISHED_KEEPALIVE_PROMPT_IDS: OrderedDict[str, None] = OrderedDict()
+_FINISHED_KEEPALIVE_PROMPT_LIMIT = 256
 _SNAPSHOT_PROFILE_RECORDS_LOCK = threading.Lock()
 _SNAPSHOT_PROFILE_RECORDS: dict[str, dict[str, Any]] = {}
 _ROOT_LOADER_PREWARM_CLASS_TYPES = frozenset(
@@ -1191,6 +1194,44 @@ def _stop_local_gap_keepalive(payload: Mapping[str, Any], *, reason: str) -> boo
     return True
 
 
+def _remember_finished_keepalive_prompt(prompt_id: str) -> None:
+    """Record a terminated prompt so late completions cannot restart its keepalive.
+
+    Callers must hold ``_LOCAL_GAP_KEEPALIVES_LOCK``.
+    """
+    _FINISHED_KEEPALIVE_PROMPT_IDS[prompt_id] = None
+    _FINISHED_KEEPALIVE_PROMPT_IDS.move_to_end(prompt_id)
+    while len(_FINISHED_KEEPALIVE_PROMPT_IDS) > _FINISHED_KEEPALIVE_PROMPT_LIMIT:
+        _FINISHED_KEEPALIVE_PROMPT_IDS.popitem(last=False)
+
+
+def stop_local_gap_keepalives_for_prompt(prompt_id: str, *, reason: str) -> int:
+    """Stop every local-gap keepalive owned by a prompt that has terminated.
+
+    ComfyUI calls this when a prompt finishes, fails, or is interrupted. Without
+    it, a keepalive outlives its prompt and keeps pinging the Modal pool for the
+    full keepalive budget, holding every idle container in that pool warm.
+    """
+    normalized_prompt_id = str(prompt_id)
+    with _LOCAL_GAP_KEEPALIVES_LOCK:
+        _remember_finished_keepalive_prompt(normalized_prompt_id)
+        stopped = [
+            (keepalive_key, _LOCAL_GAP_KEEPALIVES.pop(keepalive_key))
+            for keepalive_key in list(_LOCAL_GAP_KEEPALIVES)
+            if keepalive_key[0] == normalized_prompt_id
+        ]
+    for keepalive_key, keepalive_state in stopped:
+        keepalive_state.stop_event.set()
+        logger.info(
+            "Stopping remote local-gap keepalive prompt=%s slot=%d after component=%s reason=%s.",
+            keepalive_key[0],
+            keepalive_key[1],
+            keepalive_state.component_id,
+            reason,
+        )
+    return len(stopped)
+
+
 def _invoke_remote_local_gap_keepalive(payload: dict[str, Any]) -> Any:
     """Send one lightweight activity pulse to the payload's affinity slot."""
     remote_engine = _lookup_deployed_remote_engine(payload)
@@ -1262,19 +1303,26 @@ def _start_local_gap_keepalive(payload: Mapping[str, Any]) -> bool:
         duration_seconds,
         max(1.0, float(settings.local_gap_keepalive_interval_seconds)),
     )
-    future = _remote_modal_keepalive_executor().submit(
-        _run_local_gap_keepalive,
-        keepalive_payload,
-        stop_event,
-        duration_seconds,
-        interval_seconds,
-    )
-    keepalive_state = _LocalGapKeepaliveState(
-        component_id=str(payload.get("component_id") or "modal-component"),
-        stop_event=stop_event,
-        future=future,
-    )
     with _LOCAL_GAP_KEEPALIVES_LOCK:
+        if keepalive_key[0] in _FINISHED_KEEPALIVE_PROMPT_IDS:
+            logger.info(
+                "Skipping remote local-gap keepalive prompt=%s component=%s because the prompt already terminated.",
+                keepalive_key[0],
+                payload.get("component_id"),
+            )
+            return False
+        future = _remote_modal_keepalive_executor().submit(
+            _run_local_gap_keepalive,
+            keepalive_payload,
+            stop_event,
+            duration_seconds,
+            interval_seconds,
+        )
+        keepalive_state = _LocalGapKeepaliveState(
+            component_id=str(payload.get("component_id") or "modal-component"),
+            stop_event=stop_event,
+            future=future,
+        )
         _LOCAL_GAP_KEEPALIVES[keepalive_key] = keepalive_state
 
     def clear_completed_keepalive(completed_future: Future[Any]) -> None:

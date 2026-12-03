@@ -118,6 +118,24 @@ async def _queue_prompt_json(
     return web.json_response(response_payload)
 
 
+def _stop_prompt_local_gap_keepalives(prompt_id: str) -> None:
+    """Stop Modal local-gap keepalives once ComfyUI has finished a prompt."""
+    if __package__:
+        from .remote.modal_warmup import stop_local_gap_keepalives_for_prompt
+    else:  # pragma: no cover - flat import inside the Modal container.
+        from remote.modal_warmup import stop_local_gap_keepalives_for_prompt
+
+    stopped_count = stop_local_gap_keepalives_for_prompt(
+        prompt_id,
+        reason="prompt_finished",
+    )
+    logger.debug(
+        "Stopped %d Modal local-gap keepalive(s) after prompt=%s finished.",
+        stopped_count,
+        prompt_id,
+    )
+
+
 def _install_modal_interrupt_queue_bridge(prompt_server: Any) -> None:
     """Expose active remote work through every ComfyUI queue-state view."""
     prompt_queue = getattr(prompt_server, "prompt_queue", None)
@@ -267,6 +285,7 @@ def _install_modal_interrupt_queue_bridge(prompt_server: Any) -> None:
                 return original_task_done(item_id, *args, **kwargs)
             finally:
                 if prompt_id is not None:
+                    _stop_prompt_local_gap_keepalives(prompt_id)
                     finish_r2_writeback_prompt(prompt_id)
 
         setattr(prompt_queue, "task_done", remote_task_done)
