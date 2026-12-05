@@ -197,6 +197,8 @@ const transformedSource = `${[
   "  remoteContainerTooltip,",
   "  drawModalNodeDecoration,",
   "  updateVueExecutionLocation,",
+  "  updateVueNodeDecoration,",
+  "  shouldAnimateModalVisuals,",
   "  currentGlobalStatus,",
   "  shouldPollModalContainerStatus,",
   "  remoteCapacityWaitingMessage,",
@@ -292,6 +294,99 @@ function resetFrontendState() {
   modalToggle.modalGlobalStatusStates.clear();
   modalToggle.remoteConfiguratorPanels.clear();
 }
+
+/** Minimal DOM element that finds descendants by class name, as Nodes 2.0 decorations need. */
+class FakeVueElement {
+  constructor(className = "") {
+    this.className = className;
+    this.children = [];
+    this.dataset = {};
+    this.style = {};
+    this.hidden = false;
+    this.textContent = "";
+    this.title = "";
+    this.attributes = {};
+    this.classList = { add() {}, remove() {} };
+  }
+
+  appendChild(child) {
+    this.children.push(child);
+    return child;
+  }
+
+  append(...children) {
+    this.children.push(...children);
+  }
+
+  setAttribute(name, value) {
+    this.attributes[name] = value;
+  }
+
+  getAttribute(name) {
+    return this.attributes[name] ?? null;
+  }
+
+  removeAttribute(name) {
+    delete this.attributes[name];
+  }
+
+  remove() {}
+
+  querySelector(selector) {
+    const className = selector.replace(":scope > ", "").replace(/^\./, "");
+    for (const child of this.children) {
+      if (child.className === className) {
+        return child;
+      }
+      const nested = child.querySelector?.(selector.replace(":scope > ", ""));
+      if (nested) {
+        return nested;
+      }
+    }
+    return null;
+  }
+}
+
+// Nodes 2.0 decorations must stay static: any per-frame style change repaints the whole graph layer.
+resetFrontendState();
+const originalCreateElement = globalThis.document.createElement;
+globalThis.document.createElement = (tagName) => new FakeVueElement(tagName);
+const vueActiveNode = { id: 190, properties: { is_modal_remote: true } };
+modalToggle.modalNodeStates.set("190", { phase: modalToggle.STATE_ACTIVE, promptId: null });
+globalThis.LiteGraph.vueNodesMode = false;
+assert.equal(modalToggle.shouldAnimateModalVisuals(), true, "classic canvas pulses active nodes");
+globalThis.LiteGraph.vueNodesMode = true;
+assert.equal(modalToggle.shouldAnimateModalVisuals(), false, "Nodes 2.0 runs no pulse loop");
+
+const vueNodeElement = new FakeVueElement("lg-node");
+let boxShadowWrites = 0;
+const vueNodeStyleWrites = [];
+modalToggle.updateVueNodeDecoration(vueNodeElement, vueActiveNode);
+const vueDecoration = vueNodeElement.querySelector(":scope > .comfy-modal-vue-node-decoration");
+assert.ok(vueDecoration, "decoration mounted");
+assert.equal(vueNodeElement.dataset.modalPhase, modalToggle.STATE_ACTIVE);
+const firstActiveBorder = vueDecoration.style.borderColor;
+vueDecoration.style = new Proxy({}, {
+  set(target, key, value) {
+    vueNodeStyleWrites.push(key);
+    if (key === "boxShadow") {
+      boxShadowWrites += 1;
+    }
+    target[key] = value;
+    return true;
+  },
+});
+modalToggle.updateVueNodeDecoration(vueNodeElement, vueActiveNode);
+modalToggle.updateVueNodeDecoration(vueNodeElement, vueActiveNode);
+assert.deepEqual(vueNodeStyleWrites, [], "unchanged state writes no styles");
+
+modalToggle.modalNodeStates.set("190", { phase: modalToggle.STATE_COMPLETE, promptId: null });
+modalToggle.updateVueNodeDecoration(vueNodeElement, vueActiveNode);
+assert.equal(boxShadowWrites, 1, "a phase change rewrites the decoration once");
+assert.equal(vueNodeElement.dataset.modalPhase, modalToggle.STATE_COMPLETE);
+assert.notEqual(vueDecoration.style.borderColor, firstActiveBorder);
+globalThis.LiteGraph.vueNodesMode = false;
+globalThis.document.createElement = originalCreateElement;
 
 resetFrontendState();
 const localBottleneckNode = { id: 174, properties: {} };

@@ -132,6 +132,8 @@ const TERMINAL_PROMPT_RETENTION_MS = 60000;
 const PROGRESS_FADE_MS = 900;
 const REFOCUS_STALE_PROMPT_GRACE_MS = 30000;
 const MODAL_ANIMATION_FRAME_INTERVAL_MS = 100;
+// sin(0) puts every palette pulse at its midpoint, the colour Nodes 2.0 shows statically.
+const VUE_STATIC_PULSE_ELAPSED = 0;
 const ITERATION_RATE_SMOOTHING_FACTOR = 0.35;
 const BYTE_PROGRESS_UNITS = new Set([
   "b",
@@ -2265,10 +2267,21 @@ function progressNeedsAnimation() {
 }
 
 /**
+ * Return whether ComfyUI is rendering nodes as Nodes 2.0 (Vue) DOM elements.
+ * @returns {boolean}
+ */
+function isVueNodesRenderer() {
+  return Boolean(globalThis.LiteGraph?.vueNodesMode);
+}
+
+/**
  * Return whether any Modal canvas decoration needs a scheduled redraw.
  * @returns {boolean}
  */
 function shouldAnimateModalVisuals() {
+  if (isVueNodesRenderer()) {
+    return false;
+  }
   const hasPulsingState = Array.from(modalNodeStates.values()).some((state) =>
     isPulsingNodePhase(state.phase),
   );
@@ -5963,18 +5976,6 @@ function remoteDecorationPalette(state, elapsed) {
 }
 
 /**
- * Return the visible LiteGraph node matching a Nodes 2.0 DOM element.
- * @param {HTMLElement} nodeElement
- * @returns {LGraphNode | null}
- */
-function vueNodeForElement(nodeElement) {
-  const graph = app.canvas?.graph;
-  const graphNodes = graph?.nodes ?? graph?._nodes ?? [];
-  const elementNodeId = String(nodeElement.dataset.nodeId ?? "");
-  return graphNodes.find((node) => nodeId(node) === elementNodeId) ?? null;
-}
-
-/**
  * Remove Modal's Nodes 2.0 decoration from one DOM node.
  * @param {HTMLElement} nodeElement
  */
@@ -6087,65 +6088,134 @@ function updateVueExecutionLocation(decoration, state) {
 }
 
 /**
- * Apply Modal's current visual state to one Nodes 2.0 DOM node.
- * @param {HTMLElement} nodeElement
+ * Return the static Nodes 2.0 decoration values for one node.
+ * Nodes 2.0 draws the whole graph as one transformed DOM layer, so any per-frame
+ * style change inside a node repaints every node. DOM decorations therefore use
+ * the palette at a fixed pulse midpoint and change only when the state changes.
  * @param {LGraphNode} node
- * @param {number} timestamp
+ * @returns {{ phase: string, isContainer: boolean, localBottleneck: boolean, palette: { borderColor: string, shadowColor: string, fillColor: string | null } | null, badgeText: string, badgeTitle: string, state: Record<string, any> | null } | null}
  */
-function updateVueNodeDecoration(nodeElement, node, timestamp) {
+function vueNodeDecorationModel(node) {
   const localBottleneck = isSandwichedLocalNode(node);
   const state = getRemoteVisualState(node);
   if (!isRemoteNode(node) && !state?.isRemoteContainer && !localBottleneck) {
+    return null;
+  }
+  const isContainer = Boolean(state?.isRemoteContainer);
+  return {
+    phase: localBottleneck ? "local-bottleneck" : (state?.phase ?? "idle"),
+    isContainer,
+    localBottleneck,
+    palette: localBottleneck ? null : remoteDecorationPalette(state, VUE_STATIC_PULSE_ELAPSED),
+    badgeText: localBottleneck ? "!" : (isContainer ? "Σ" : String(state?.componentLabel ?? "")),
+    badgeTitle: localBottleneck
+      ? LOCAL_BOTTLENECK_TOOLTIP
+      : (isContainer ? remoteContainerTooltip(state) : ""),
+    state,
+  };
+}
+
+/**
+ * Return a string that changes whenever a Nodes 2.0 decoration must be rewritten.
+ * @param {NonNullable<ReturnType<typeof vueNodeDecorationModel>>} model
+ * @returns {string}
+ */
+function vueNodeDecorationSignature(model) {
+  const location = model.state?.executionLocation;
+  return JSON.stringify([
+    model.phase,
+    model.isContainer,
+    model.palette,
+    model.badgeText,
+    model.badgeTitle,
+    model.state?.scheduledEnvironmentCount ?? 0,
+    Boolean(model.state?.isActiveRemoteNode || model.state?.isActiveComponentMember),
+    location?.label ?? "",
+    location?.provider ?? "",
+  ]);
+}
+
+/**
+ * Return the node body's corner radius, reading computed style only once per decoration.
+ * @param {HTMLElement} nodeElement
+ * @param {HTMLDivElement} decoration
+ * @returns {string}
+ */
+function vueNodeBorderRadius(nodeElement, decoration) {
+  if (decoration.dataset.modalBorderRadius) {
+    return decoration.dataset.modalBorderRadius;
+  }
+  const innerWrapper = nodeElement.querySelector(':scope > [data-testid="node-inner-wrapper"]');
+  const borderRadius =
+    (innerWrapper && typeof getComputedStyle === "function"
+      ? getComputedStyle(innerWrapper).borderRadius
+      : "") || "12px";
+  decoration.dataset.modalBorderRadius = borderRadius;
+  return borderRadius;
+}
+
+/**
+ * Apply Modal's current visual state to one Nodes 2.0 DOM node.
+ * @param {HTMLElement} nodeElement
+ * @param {LGraphNode} node
+ */
+function updateVueNodeDecoration(nodeElement, node) {
+  const model = vueNodeDecorationModel(node);
+  if (!model) {
     clearVueNodeDecoration(nodeElement);
     return;
   }
-  const palette = localBottleneck ? null : remoteDecorationPalette(state, timestamp / 1000);
   const decoration = ensureVueNodeDecoration(nodeElement);
-  const innerWrapper = nodeElement.querySelector(':scope > [data-testid="node-inner-wrapper"]');
-  const borderRadius =
-    innerWrapper && typeof getComputedStyle === "function"
-      ? getComputedStyle(innerWrapper).borderRadius
-      : "12px";
+  const signature = vueNodeDecorationSignature(model);
+  if (decoration.dataset.modalSignature === signature) {
+    return;
+  }
+  const { palette, localBottleneck } = model;
+  decoration.style.borderRadius = vueNodeBorderRadius(nodeElement, decoration);
   decoration.style.borderColor = palette?.borderColor ?? "transparent";
   decoration.style.backgroundColor = palette?.fillColor ?? "transparent";
-  decoration.style.borderRadius = borderRadius || "12px";
   decoration.style.boxShadow = palette ? `0 0 8px ${palette.shadowColor}` : "none";
-  const phase = localBottleneck ? "local-bottleneck" : (state?.phase ?? "idle");
   nodeElement.classList.add("comfy-modal-vue-node");
-  nodeElement.dataset.modalPhase = phase;
-  if (state?.isRemoteContainer) {
+  nodeElement.dataset.modalPhase = model.phase;
+  if (model.isContainer) {
     nodeElement.dataset.modalContainer = "true";
   } else {
     delete nodeElement.dataset.modalContainer;
   }
   const badge = decoration.querySelector(".comfy-modal-vue-node-badge");
-  const badgeText = localBottleneck
-    ? "!"
-    : (state?.isRemoteContainer ? "Σ" : String(state?.componentLabel ?? ""));
-  badge.textContent = badgeText;
-  badge.hidden = !badgeText;
-  badge.title = localBottleneck
-    ? LOCAL_BOTTLENECK_TOOLTIP
-    : (state?.isRemoteContainer ? remoteContainerTooltip(state) : "");
+  badge.textContent = model.badgeText;
+  badge.hidden = !model.badgeText;
+  badge.title = model.badgeTitle;
   badge.style.borderColor = localBottleneck
     ? LOCAL_BOTTLENECK_BADGE_BORDER_COLOR
     : palette.borderColor;
   badge.style.boxShadow = localBottleneck ? "none" : `0 0 8px ${palette.shadowColor}`;
-  updateVueExecutionLocation(decoration, state);
+  updateVueExecutionLocation(decoration, model.state);
+  decoration.dataset.modalSignature = signature;
+}
+
+/**
+ * Index the visible graph's nodes by their string id.
+ * @returns {Map<string, LGraphNode>}
+ */
+function visibleGraphNodesById() {
+  const graph = app.canvas?.graph;
+  const graphNodes = graph?.nodes ?? graph?._nodes ?? [];
+  return new Map(graphNodes.map((node) => [nodeId(node), node]));
 }
 
 /**
  * Synchronize Modal decorations onto all currently rendered Nodes 2.0 nodes.
- * @param {number | undefined} timestamp
  */
-function syncVueNodeDecorations(timestamp = performance.now()) {
+function syncVueNodeDecorations() {
   if (typeof document === "undefined") {
     return;
   }
+  const nodesById = visibleGraphNodesById();
   for (const nodeElement of document.querySelectorAll(".lg-node[data-node-id]")) {
-    const node = vueNodeForElement(nodeElement);
+    const node = nodesById.get(String(nodeElement.dataset.nodeId ?? ""));
     if (node) {
-      updateVueNodeDecoration(nodeElement, node, timestamp);
+      updateVueNodeDecoration(nodeElement, node);
     } else {
       clearVueNodeDecoration(nodeElement);
     }
@@ -6160,14 +6230,14 @@ function queueVueNodeDecorationSync() {
     return;
   }
   vueNodeSyncScheduled = true;
-  const callback = (timestamp) => {
+  const callback = () => {
     vueNodeSyncScheduled = false;
-    syncVueNodeDecorations(timestamp);
+    syncVueNodeDecorations();
   };
   if (typeof requestAnimationFrame === "function") {
     requestAnimationFrame(callback);
   } else {
-    setTimeout(() => callback(performance.now()), 0);
+    setTimeout(callback, 0);
   }
 }
 
