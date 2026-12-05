@@ -330,6 +330,8 @@ Remote state is shown directly on the canvas, in both the legacy LiteGraph rende
 - neutral `!` badge on a local node: the planner found a remote → local → remote path through it, which may force extra component splits and transfers
 - numbered badge: remote component assignment for the current prompt
 
+The pulsing borders animate only in the legacy renderer. Nodes 2.0 draws the whole graph as one transformed DOM layer, where changing a node's style repaints every node, so there the same colors are drawn without the pulse. They are redrawn only when a node's state changes.
+
 Subgraph containers inherit a derived summary decoration (marked with a `Σ` badge) whenever any nested descendant runs remotely, using the most operationally important descendant state for the border color.
 
 Active remote nodes show a small progress panel with a Modal, SSH terminal, or Vast.ai icon beside every bar, per-bar `it/s` rates, human-readable `B/s` through `TB/s` transfer rates for file downloads, and `tok/s`, token counts, and TTFT for LLM nodes. LLM preparation is reported on the actual LLM node—not the remote component's representative node—with distinct metadata inspection, snapshot lookup, concurrent-download wait, download preparation, transfer, cached, and ready states. When a prompt is scheduled across more than one remote environment, the panel also names where each component is running — the Modal container id or the SSH host name. Preview images and UI payloads from remote nodes stream back into the local session while the component is still running, and progress state is reconciled against queue history when the browser regains focus so cancelled prompts do not leave stale bars behind.

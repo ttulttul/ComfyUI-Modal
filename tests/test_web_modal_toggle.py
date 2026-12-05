@@ -263,9 +263,9 @@ def test_nodes_2_0_dom_nodes_receive_remote_state_decorations() -> None:
     source = _modal_toggle_source()
 
     assert "function remoteDecorationPalette(state, elapsed)" in source
-    assert "function syncVueNodeDecorations(timestamp = performance.now())" in source
+    assert "function syncVueNodeDecorations()" in source
     assert 'document.querySelectorAll(".lg-node[data-node-id]")' in source
-    assert 'nodeElement.dataset.modalPhase = phase;' in source
+    assert 'nodeElement.dataset.modalPhase = model.phase;' in source
     assert 'decoration.style.borderColor = palette?.borderColor ?? "transparent";' in source
     assert (
         'decoration.style.backgroundColor = palette?.fillColor ?? "transparent";'
@@ -351,17 +351,17 @@ def test_planner_marks_sandwiched_local_nodes_without_error_styling() -> None:
     assert "LOCAL_BOTTLENECK_BORDER_COLOR" not in source
     assert "LOCAL_BOTTLENECK_FILL_COLOR" not in source
     assert "LOCAL_BOTTLENECK_SHADOW_COLOR" not in source
-    assert 'const palette = localBottleneck ? null :' in source
+    assert 'palette: localBottleneck ? null :' in source
     assert 'decoration.style.borderColor = palette?.borderColor ?? "transparent";' in source
     assert 'decoration.style.boxShadow = palette ?' in source
-    assert 'const phase = localBottleneck ? "local-bottleneck"' in source
+    assert 'phase: localBottleneck ? "local-bottleneck"' in source
     assert "const nodeBadgeText = localBottleneck" in source
     assert (
         'const LOCAL_BOTTLENECK_TOOLTIP = "Did you mean to make this node execute '
         'on Modal?";'
         in source
     )
-    assert "badge.title = localBottleneck" in source
+    assert "badgeTitle: localBottleneck" in source
     assert "function localBottleneckBadgeContainsPoint(" in source
     assert "updateLegacyModalTooltip(graphCanvas, tooltip);" in source
     assert 'data-modal-phase="local-bottleneck"' in source
