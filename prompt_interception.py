@@ -499,6 +499,7 @@ def _plan_remote_component_execution(
     environment_status_callback: EnvironmentSetupStatusCallback | None,
     plan_callback: ExecutionPlanStatusCallback | None,
     occupied_environment_ids: frozenset[str],
+    cancellation_check: Callable[[], bool] | None = None,
 ) -> set[str]:
     """Plan providers, record locations, and mark session boundaries."""
     execution_plan = _plan_component_execution(
@@ -510,6 +511,7 @@ def _plan_remote_component_execution(
         environment_status_callback=environment_status_callback,
         plan_callback=plan_callback,
         occupied_environment_ids=occupied_environment_ids,
+        cancellation_check=cancellation_check,
     )
     state.execution_plan = execution_plan
     state.assignments = execution_plan.assignments
@@ -1198,6 +1200,7 @@ def rewrite_prompt_for_modal(
         environment_status_callback=environment_status_callback,
         plan_callback=plan_callback,
         occupied_environment_ids=occupied_environment_ids,
+        cancellation_check=cancellation_check,
     )
     _resolve_execution_resources(state)
     _assign_component_worker_indices(state, session_component_ids)

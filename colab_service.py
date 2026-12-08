@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Callable, Iterator, Mapping
 
 if __package__:
-    from .colab_cli import ColabCli, ColabCliError
+    from .colab_cli import ColabCli, ColabCliCancelledError, ColabCliError
     from .colab_cli_install import (
         ensure_colab_cli,
         ensure_colab_ssh_identity,
@@ -20,6 +20,7 @@ if __package__:
     )
     from .colab_executor import ColabExecutorClient
     from .colab_leases import (
+        ColabLeaseCancelledError,
         ColabLeaseManager,
         ColabLeaseRecord,
         ColabLeaseRegistry,
@@ -46,17 +47,27 @@ if __package__:
         custom_node_runtime_packages,
     )
     from .settings import ModalSyncSettings, discover_comfyui_user_directory
-    from .sync_engine import ModalAssetSyncEngine
-    from .vast_ssh import VastSshError, VastSshRunner, VastSshVolumeBackend
+    from .sync_engine import ModalAssetSyncEngine, SyncCancelledError
+    from .vast_ssh import (
+        VastSshCancelledError,
+        VastSshError,
+        VastSshRunner,
+        VastSshVolumeBackend,
+    )
 else:  # pragma: no cover - direct debugging imports.
-    from colab_cli import ColabCli, ColabCliError
+    from colab_cli import ColabCli, ColabCliCancelledError, ColabCliError
     from colab_cli_install import (
         ensure_colab_cli,
         ensure_colab_ssh_identity,
         find_colab_binary,
     )
     from colab_executor import ColabExecutorClient
-    from colab_leases import ColabLeaseManager, ColabLeaseRecord, ColabLeaseRegistry
+    from colab_leases import (
+        ColabLeaseCancelledError,
+        ColabLeaseManager,
+        ColabLeaseRecord,
+        ColabLeaseRegistry,
+    )
     from colab_models import ColabResourceProfile, ColabTorchSource
     from colab_runtime import (
         ColabRuntimeConfiguration,
@@ -79,8 +90,13 @@ else:  # pragma: no cover - direct debugging imports.
         custom_node_runtime_packages,
     )
     from settings import ModalSyncSettings, discover_comfyui_user_directory
-    from sync_engine import ModalAssetSyncEngine
-    from vast_ssh import VastSshError, VastSshRunner, VastSshVolumeBackend
+    from sync_engine import ModalAssetSyncEngine, SyncCancelledError
+    from vast_ssh import (
+        VastSshCancelledError,
+        VastSshError,
+        VastSshRunner,
+        VastSshVolumeBackend,
+    )
 
 logger = logging.getLogger(__name__)
 
@@ -227,34 +243,72 @@ class ColabService:
         *,
         slot: int = 0,
         status_callback: Callable[[str], None] | None = None,
+        cancellation_check: Callable[[], bool] | None = None,
     ) -> ColabLeaseRecord:
-        """Return a ready runtime for one profile slot, allocating it when needed."""
-        with self.lease_manager.slot_lock(profile.profile_id, slot):
-            lease = self.lease_manager.reusable_lease(
-                profile,
-                slot,
-                self.runtime_fingerprint,
-            )
-            if lease is not None and self._try_prepare(lease, profile, status_callback):
-                return self.registry.get(lease.session_name) or lease
+        """Return a ready runtime for one profile slot, allocating it when needed.
+
+        Every wait in here (the slot lock, `colab new`, bootstrap over SSH and
+        worker startup) stops promptly once the cancellation check fires.
+        """
+        try:
+            return self._acquire(profile, slot, status_callback, cancellation_check)
+        except (
+            ColabCliCancelledError,
+            ColabLeaseCancelledError,
+            VastSshCancelledError,
+        ) as exc:
+            logger.info("Cancelled Colab capacity preparation for slot %d: %s", slot, exc)
+            raise SyncCancelledError("Remote workflow preparation was cancelled.") from exc
+
+    def _acquire(
+        self,
+        profile: ColabResourceProfile,
+        slot: int,
+        status_callback: Callable[[str], None] | None,
+        cancellation_check: Callable[[], bool] | None,
+    ) -> ColabLeaseRecord:
+        """Reuse or allocate one slot's runtime while holding the slot's lock."""
+        manager = self.lease_manager
+        lock = manager.acquire_slot_lock(profile.profile_id, slot, cancellation_check)
+        try:
+            lease = manager.reusable_lease(profile, slot, self.runtime_fingerprint)
+            if lease is not None:
+                with manager.preparing(lease.session_name):
+                    if self._try_prepare(lease, profile, status_callback, cancellation_check):
+                        return self.registry.get(lease.session_name) or lease
             _emit(
                 status_callback,
                 f"Allocating a Colab {profile.gpu_type} runtime (slot {slot})",
             )
-            lease = self.lease_manager.allocate(profile, slot, self.runtime_fingerprint)
-            self._prepare_or_release(lease, profile, status_callback)
+            lease = manager.allocate(
+                profile,
+                slot,
+                self.runtime_fingerprint,
+                cancellation_check=cancellation_check,
+            )
+            with manager.preparing(lease.session_name):
+                self._prepare_or_release(lease, profile, status_callback, cancellation_check)
             return self.registry.get(lease.session_name) or lease
+        finally:
+            lock.release()
 
     def _try_prepare(
         self,
         lease: ColabLeaseRecord,
         profile: ColabResourceProfile,
         status_callback: Callable[[str], None] | None,
+        cancellation_check: Callable[[], bool] | None,
     ) -> bool:
-        """Reuse one existing runtime, releasing it when it no longer answers."""
+        """Reuse one existing runtime, releasing it when it no longer answers.
+
+        A cancellation propagates without releasing it, since the runtime is
+        still healthy for the next prompt.
+        """
         _emit(status_callback, f"Reusing Colab runtime {lease.session_name}")
         try:
-            self._prepare(lease, profile, status_callback)
+            self._prepare(lease, profile, status_callback, cancellation_check)
+        except (ColabCliCancelledError, VastSshCancelledError):
+            raise
         except (ColabCliError, OSError, RuntimeError, TimeoutError, ValueError) as exc:
             logger.warning(
                 "Discarding unusable Colab runtime session=%s: %s",
@@ -270,11 +324,12 @@ class ColabService:
         lease: ColabLeaseRecord,
         profile: ColabResourceProfile,
         status_callback: Callable[[str], None] | None,
+        cancellation_check: Callable[[], bool] | None,
     ) -> None:
         """Bootstrap a new runtime, stopping it so a failure never bills idly."""
         prepared = False
         try:
-            self._prepare(lease, profile, status_callback)
+            self._prepare(lease, profile, status_callback, cancellation_check)
             prepared = True
         finally:
             if not prepared:
@@ -285,6 +340,7 @@ class ColabService:
         lease: ColabLeaseRecord,
         profile: ColabResourceProfile,
         status_callback: Callable[[str], None] | None,
+        cancellation_check: Callable[[], bool] | None,
     ) -> None:
         """Install and start the worker, then record the runtime as ready."""
         runtime = ColabRuntimeManager(
@@ -292,6 +348,7 @@ class ColabService:
             configuration=self.runtime_configuration(profile.torch_source),
             source_bundle=self.source_bundle,
             status_callback=status_callback,
+            cancellation_check=cancellation_check,
         )
         runtime.ensure_worker()
         self.lease_manager.mark_ready(

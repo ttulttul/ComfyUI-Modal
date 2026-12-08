@@ -312,6 +312,8 @@ Cost-aware placement prices a Colab runtime as compute units per hour × USD per
 
 Runtimes are reused across prompts. A background reaper stops a runtime once it has been idle past the configured retention (30 minutes by default), and forgets runtimes Colab reclaimed on its own. Colab reclaims runtimes that show no kernel activity, and SSH traffic does not count, so while a runtime is retained the reaper also runs a no-op `colab exec` every 15 minutes. Runtime names start with `comfy-`, appear in `colab sessions`, and can always be stopped by hand with `colab stop -s <name>`. The registry of managed runtimes lives in `<ComfyUI user directory>/comfyui-modal/colab-leases.json`; it contains no credentials.
 
+Cancelling a prompt stops Colab preparation straight away, wherever it is. That covers waiting behind another prompt for the same slot, a `colab new` that is still waiting for Google to assign a GPU (which can take several minutes when an accelerator is scarce), dependency installation, source upload and worker startup. A runtime that was being created for the cancelled prompt is released, including one Google may already have assigned. A warm runtime that was only being reused stays available for the next prompt.
+
 Colab limits how many SSH sessions may be open to one runtime. Every command to a runtime therefore shares one multiplexed OpenSSH connection (`ControlMaster`) through a single `colab ssh --proxy-mode` bridge.
 
 ### Cost- And Capability-Aware Scheduling

@@ -13,6 +13,7 @@ import json
 import logging
 import math
 import shlex
+import subprocess
 import tarfile
 import threading
 import time
@@ -31,7 +32,7 @@ if __package__:
         select_remote_torch_build,
     )
     from .ssh_runtime import worker_runtime_source_files
-    from .vast_ssh import VastSshError, VastSshRunner
+    from .vast_ssh import VastSshCancelledError, VastSshError, VastSshRunner
 else:  # pragma: no cover - direct debugging imports.
     from colab_models import ColabTorchSource
     from colab_ssh import COLAB_REMOTE_ENVIRONMENT_FILE
@@ -43,7 +44,7 @@ else:  # pragma: no cover - direct debugging imports.
         select_remote_torch_build,
     )
     from ssh_runtime import worker_runtime_source_files
-    from vast_ssh import VastSshError, VastSshRunner
+    from vast_ssh import VastSshCancelledError, VastSshError, VastSshRunner
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +55,7 @@ _STATUS_PREFIX = "[comfy-colab] "
 _DEPENDENCY_MARKER = ".dependency-fingerprint"
 _SOURCE_MARKER = ".source-fingerprint"
 _BOOTSTRAP_TAIL_LINES = 40
+_CANCELLATION_POLL_SECONDS = 0.25
 _SOURCE_INSTALLER = """\
 import io
 import os
@@ -364,6 +366,7 @@ class ColabRuntimeManager:
     configuration: ColabRuntimeConfiguration
     source_bundle: Callable[[], bytes]
     status_callback: Callable[[str], None] | None = None
+    cancellation_check: Callable[[], bool] | None = None
     monotonic: Callable[[], float] = time.monotonic
     sleep: Callable[[float], None] = time.sleep
     _bundle_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
@@ -397,7 +400,11 @@ class ColabRuntimeManager:
             "echo '|'; "
             f"cat {shlex.quote(str(root / _SOURCE_MARKER))} 2>/dev/null || true"
         )
-        result = self.runner.run(("sh", "-c", script), timeout_seconds=120.0)
+        result = self.runner.run(
+            ("sh", "-c", script),
+            timeout_seconds=120.0,
+            cancellation_check=self.cancellation_check,
+        )
         dependency, _, source = result.stdout_text.partition("|")
         return ColabRuntimeState(
             dependency_fingerprint=dependency.strip(),
@@ -424,7 +431,10 @@ class ColabRuntimeManager:
                 (str(self.configuration.python_path), "-m", "remote.ssh_worker", "runtime-info"),
                 check=False,
                 timeout_seconds=120.0,
+                cancellation_check=self.cancellation_check,
             )
+        except VastSshCancelledError:
+            raise
         except VastSshError as exc:
             logger.info("Colab worker probe failed: %s", exc)
             return None
@@ -445,6 +455,7 @@ class ColabRuntimeManager:
             self.configuration.bootstrap_script(),
             timeout_seconds=self.configuration.bootstrap_timeout_seconds,
             status_callback=self._emit_status,
+            cancellation_check=self.cancellation_check,
         )
         logger.info(
             "Installed Colab worker dependencies in %.1fs.",
@@ -470,6 +481,7 @@ class ColabRuntimeManager:
             ),
             input_payload=payload,
             timeout_seconds=max(300.0, len(payload) / (512 * 1024)),
+            cancellation_check=self.cancellation_check,
         )
         logger.info(
             "Installed Colab worker sources fingerprint=%s bytes=%d.",
@@ -487,6 +499,7 @@ class ColabRuntimeManager:
                 command,
             ),
             timeout_seconds=60.0,
+            cancellation_check=self.cancellation_check,
         )
 
     def _wait_until_ready(self) -> dict[str, Any]:
@@ -514,8 +527,14 @@ class ColabRuntimeManager:
                     f"{self.configuration.storage_root}/logs/colab-worker.log on "
                     "the runtime."
                 )
+            self._raise_if_cancelled()
             self.sleep(min(delay, remaining))
             delay *= self.configuration.readiness_backoff_multiplier
+
+    def _raise_if_cancelled(self) -> None:
+        """Stop setup between steps once the prompt has been cancelled."""
+        if self.cancellation_check is not None and self.cancellation_check():
+            raise VastSshCancelledError("Colab runtime setup was cancelled.")
 
     def _emit_status(self, message: str) -> None:
         """Forward one setup update to the workflow UI when available."""
@@ -530,6 +549,7 @@ def _run_streamed_script(
     *,
     timeout_seconds: float,
     status_callback: Callable[[str], None],
+    cancellation_check: Callable[[], bool] | None = None,
 ) -> None:
     """Pipe one bash script to the runtime and forward its status lines."""
     process = runner.popen(("bash", "-s"))
@@ -546,6 +566,14 @@ def _run_streamed_script(
     timer = threading.Timer(timeout_seconds, process.kill)
     timer.daemon = True
     timer.start()
+    cancelled = threading.Event()
+    finished = threading.Event()
+    if cancellation_check is not None:
+        threading.Thread(
+            target=_kill_on_cancellation,
+            args=(process, cancellation_check, cancelled, finished),
+            daemon=True,
+        ).start()
     tail: list[str] = []
     try:
         process.stdin.write(script.encode("utf-8"))
@@ -558,6 +586,9 @@ def _run_streamed_script(
         returncode = process.wait()
     finally:
         timer.cancel()
+        finished.set()
+    if cancelled.is_set():
+        raise VastSshCancelledError("Colab dependency bootstrap was cancelled.")
     stderr_thread.join(timeout=5.0)
     stderr_text = b"".join(stderr_chunks)[-16384:].decode("utf-8", errors="replace")
     if returncode != 0:
@@ -566,6 +597,20 @@ def _run_streamed_script(
             f"Colab dependency bootstrap failed with exit status {returncode}:\n"
             f"{detail.strip() or 'no diagnostic output'}"
         )
+
+
+def _kill_on_cancellation(
+    process: subprocess.Popen[bytes],
+    cancellation_check: Callable[[], bool],
+    cancelled: threading.Event,
+    finished: threading.Event,
+) -> None:
+    """Kill the bootstrap shell as soon as the prompt is cancelled."""
+    while not finished.wait(_CANCELLATION_POLL_SECONDS):
+        if cancellation_check():
+            cancelled.set()
+            process.kill()
+            return
 
 
 def _drain_bounded(stream: BinaryIO, chunks: list[bytes]) -> None:
