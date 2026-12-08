@@ -10,11 +10,13 @@ from pathlib import PurePosixPath
 from typing import Any
 
 if __package__:
+    from .colab_models import ColabResourceProfile
     from .execution_environments import ExecutionProvider
     from .remote_hosts import SshHostConfig
     from .settings import ModalCooldownPolicy
     from .vast_models import VastResourceProfile
 else:  # pragma: no cover - direct ComfyUI loading fallback.
+    from colab_models import ColabResourceProfile
     from execution_environments import ExecutionProvider
     from remote_hosts import SshHostConfig
     from settings import ModalCooldownPolicy
@@ -253,6 +255,43 @@ class VastRemoteConfiguration(RemoteConfiguration):
 
 
 @dataclass(frozen=True)
+class ColabRemoteConfiguration(RemoteConfiguration):
+    """Declare one Google Colab GPU pool allocated through the Colab CLI."""
+
+    profile: ColabResourceProfile
+
+    def __post_init__(self) -> None:
+        """Keep the wrapper identity aligned with the underlying Colab profile."""
+        super().__post_init__()
+        if self.profile.profile_id != self.configuration_id:
+            raise ValueError("Colab profile_id must match its remote configuration_id.")
+        if self.profile.profile_name != self.display_name:
+            raise ValueError(
+                "Colab profile_name must match its remote configuration display_name."
+            )
+
+    @property
+    def provider(self) -> ExecutionProvider:
+        """Return the Google Colab provider identifier."""
+        return ExecutionProvider.COLAB
+
+    @property
+    def capacity_limit(self) -> int:
+        """Return the maximum number of concurrently managed Colab runtimes."""
+        return self.profile.maximum_instances
+
+    def to_safe_dict(self) -> dict[str, Any]:
+        """Return credential-free Colab configuration metadata."""
+        return {
+            "configuration_id": self.configuration_id,
+            "display_name": self.display_name,
+            "provider": self.provider.value,
+            "maximum_instances": self.profile.maximum_instances,
+            "colab": self.profile.to_safe_dict(),
+        }
+
+
+@dataclass(frozen=True)
 class SshRemoteConfiguration(RemoteConfiguration):
     """Declare one SSH-accessible Docker host and its worker capacity."""
 
@@ -321,7 +360,7 @@ class RemoteConfigurationSet:
         ):
             raise ValueError(
                 "Remote Execution Configurator requires at least one Modal, Vast.ai, "
-                "or SSH capacity configuration."
+                "Google Colab, or SSH capacity configuration."
             )
         modal_gpu_types = [
             configuration.gpu_type
@@ -393,6 +432,7 @@ class RemoteConfigurationSet:
 
 
 __all__ = [
+    "ColabRemoteConfiguration",
     "ModalRemoteConfiguration",
     "RemoteConfiguration",
     "RemoteConfigurationSet",

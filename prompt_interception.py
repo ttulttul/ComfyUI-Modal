@@ -415,6 +415,8 @@ class _PromptRewriteState:
     remote_sessions: dict[str, dict[str, Any]] = field(default_factory=dict)
     vast_service: VastService | None = None
     vast_leases: dict[str, Any] = field(default_factory=dict)
+    colab_service: Any | None = None
+    colab_leases: dict[str, Any] = field(default_factory=dict)
     workflow_r2_cache: Any | None = None
     ssh_hosts: dict[str, Any] = field(default_factory=dict)
     sync_engines: dict[str, ModalAssetSyncEngine] = field(default_factory=dict)
@@ -518,6 +520,7 @@ def _plan_remote_component_execution(
             assignment,
             execution_plan.ssh_hosts_by_id,
             execution_plan.vast_leases_by_environment,
+            execution_plan.colab_leases_by_environment,
         )
         if execution_location:
             state.summary.execution_locations_by_environment[
@@ -584,6 +587,15 @@ def _resolve_execution_resources(state: _PromptRewriteState) -> None:
     """Resolve Vast, R2, and SSH resources needed after placement."""
     assert state.execution_plan is not None
     _resolve_vast_service(state)
+    state.colab_service = state.execution_plan.colab_service
+    state.colab_leases = dict(state.execution_plan.colab_leases_by_environment)
+    if state.colab_service is None and any(
+        assignment.provider is ExecutionProvider.COLAB
+        for assignment in state.assignments.values()
+    ):
+        raise ModalPromptValidationError(
+            "Google Colab assignment has no active controller service."
+        )
     state.workflow_r2_cache = (
         _workflow_r2_cache(state.execution_plan.configuration_set)
         if any(
@@ -594,6 +606,8 @@ def _resolve_execution_resources(state: _PromptRewriteState) -> None:
     )
     if state.workflow_r2_cache is not None and state.vast_service is not None:
         state.vast_service.r2_cache = state.workflow_r2_cache
+    if state.workflow_r2_cache is not None and state.colab_service is not None:
+        state.colab_service.r2_cache = state.workflow_r2_cache
     state.ssh_hosts = dict(state.execution_plan.ssh_hosts_by_id)
     if not state.ssh_hosts:
         state.ssh_hosts = {
@@ -615,7 +629,11 @@ def _assign_component_worker_indices(
     for component in state.components:
         component_id = component.representative_node_id
         assignment = state.assignments[component_id]
-        if assignment.provider in {ExecutionProvider.MODAL, ExecutionProvider.VAST}:
+        if assignment.provider in {
+            ExecutionProvider.MODAL,
+            ExecutionProvider.VAST,
+            ExecutionProvider.COLAB,
+        }:
             worker_index = 0
         elif state.execution_plan.configuration_set is not None:
             worker_index = assignment.capacity_slot_index
@@ -669,6 +687,15 @@ def _sync_engine_for_assignment(
             )
         lease = state.vast_leases[assignment.environment_id]
         sync_engine = state.vast_service.sync_engine(lease)
+        sync_engine.cancellation_check = cancellation_check
+        return sync_engine
+    if assignment.provider is ExecutionProvider.COLAB:
+        if state.colab_service is None:
+            raise ModalPromptValidationError(
+                "Google Colab assignment has no active controller service."
+            )
+        lease = state.colab_leases[assignment.environment_id]
+        sync_engine = state.colab_service.sync_engine(lease)
         sync_engine.cancellation_check = cancellation_check
         return sync_engine
     host = state.ssh_hosts.get(assignment.environment_id)
@@ -879,7 +906,7 @@ def _build_stamped_component_payload(
         state.summary.execution_worker_indices_by_representative.get(component_id, 0),
         _component_execution_signature(component, state.prompt),
         _execution_location_for_assignment(
-            assignment, state.ssh_hosts, state.vast_leases
+            assignment, state.ssh_hosts, state.vast_leases, state.colab_leases
         ),
         _configured_provider_metadata(
             execution_plan=state.execution_plan,

@@ -231,7 +231,15 @@ class ModalAssetSyncEngine:
             return "the self-hosted worker"
         if self.settings.execution_mode == "vast":
             return "the Vast.ai instance"
+        if self.settings.execution_mode == "colab":
+            return "the Google Colab runtime"
         return "Modal"
+
+    def _provider_short_label(self) -> str:
+        """Return the provider name used in Hugging Face materializer progress."""
+        if self.settings.execution_mode == "colab":
+            return "Google Colab"
+        return "Vast.ai"
 
     def preflight_r2_access(
         self,
@@ -611,7 +619,7 @@ class ModalAssetSyncEngine:
             _format_indexed_asset_status(
                 spec.local_path.name,
                 action="Downloading asset",
-                location="from Hugging Face on Vast.ai",
+                location=f"from Hugging Face on {self._provider_short_label()}",
                 item_index=spec.status_current,
                 total_items=spec.status_total,
             ),
@@ -740,7 +748,7 @@ class ModalAssetSyncEngine:
                 _format_indexed_asset_status(
                     local_path.name,
                     action="Identifying Hugging Face source",
-                    location="for Vast.ai",
+                    location=f"for {self._provider_short_label()}",
                     item_index=item_index,
                     total_items=total_items,
                 ),

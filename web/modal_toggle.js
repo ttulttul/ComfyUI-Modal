@@ -30,6 +30,7 @@ const LOCAL_MODAL_NODE_IDS = new Set([
   "ModalRemoteConfiguration",
   "VastRemoteConfiguration",
   "SshRemoteConfiguration",
+  "ColabRemoteConfiguration",
   "R2StorageBackingConfiguration",
   "SynchronizeFolderConfiguration",
   "RemoteExecutionConfigurator",
@@ -107,14 +108,25 @@ const REMOTE_LOCATION_ICON_SOURCES = {
   ssh_docker: `data:image/svg+xml;charset=utf-8,${encodeURIComponent(
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 73 73"><rect x="1" y="1" width="71" height="71" rx="14" fill="#fff" stroke="#000" stroke-width="2"/><path d="M60.24 17.02H12.66A1.66 1.66 0 0 0 11 18.68v8.26h50.9v-8.26a1.66 1.66 0 0 0-1.66-1.66Zm-17.2 7.18a2.21 2.21 0 1 1 0-4.43 2.21 2.21 0 0 1 0 4.43Zm6.03 0a2.21 2.21 0 1 1 0-4.43 2.21 2.21 0 0 1 0 4.43Zm6.03 0a2.21 2.21 0 1 1 0-4.43 2.21 2.21 0 0 1 0 4.43ZM11 30.26v23.83c0 .92.74 1.66 1.66 1.66h47.58c.92 0 1.66-.74 1.66-1.66V30.26H11Zm23.41 14.01-5.44 4.62a1.66 1.66 0 0 1-2.15-2.53l3.95-3.35-3.95-3.36a1.66 1.66 0 1 1 2.15-2.53l5.44 4.62a1.66 1.66 0 0 1 0 2.53ZM45 49.29h-6.55a1.66 1.66 0 1 1 0-3.32H45a1.66 1.66 0 1 1 0 3.32Z"/></svg>',
   )}`,
+  colab: `data:image/svg+xml;charset=utf-8,${encodeURIComponent(
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect x="2" y="2" width="60" height="60" rx="12" fill="#F9AB00"/><rect x="18" y="18" width="28" height="28" rx="4" fill="#fff"/><rect x="25" y="25" width="14" height="14" rx="2" fill="#E37400"/><path stroke="#fff" stroke-width="3" stroke-linecap="round" d="M24 10v6M32 10v6M40 10v6M24 48v6M32 48v6M40 48v6M10 24h6M10 32h6M10 40h6M48 24h6M48 32h6M48 40h6"/></svg>',
+  )}`,
   vast: `data:image/svg+xml;charset=utf-8,${encodeURIComponent(
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 54.3 46.28"><path fill="#fff" d="M45.46.04l-12.43,25.42-7.71,16.46c-.16.47-.49.84-.94,1.06-.44.22-.95.25-1.42.09-.47-.16-.85-.49-1.07-.94L4.1,5.73l3.34-1.63,17.08,34.94,1.67-3.56L8.84,0,0,4.32l19.14,39.15c.58,1.18,1.58,2.06,2.82,2.49,1.24.42,2.58.34,3.76-.24.25-.12.5-.27.73-.44.3-.22.56-.53.74-.91.5-1.04,1.81-3.74,1.87-3.85L46.86,4.14l3.34,1.63-17.8,36.4c-.22.44-.59.78-1.07.94-.47.16-.97.13-1.42-.09-.02,0-.04-.03-.06-.04l-1.3,2.78s.01,0,.02.01c.68.34,1.42.5,2.16.5.54,0,1.08-.09,1.6-.27,1.24-.43,2.24-1.31,2.82-2.49L54.3,4.36,45.46.04Z"/></svg>',
   )}`,
 };
+// Providers whose capacity is acquired after planning: the plan first names a
+// provisional `<provider>:<configuration_id>` lane, then a concrete lane whose id
+// appends a provider-specific suffix (a Vast instance id or a Colab session).
+const PROVISIONAL_CAPACITY_PROVIDERS = Object.freeze({
+  vast: { label: "Vast.ai", suffixPattern: /^\d+$/ },
+  colab: { label: "Google Colab", suffixPattern: /^[a-z0-9-]+$/ },
+});
 const REMOTE_LOCATION_ICON_ASPECT_RATIOS = Object.freeze({
   modal: 368 / 192,
   ssh_docker: 1,
   vast: 54.3 / 46.28,
+  colab: 1,
 });
 
 const STATE_SETUP = "setup";
@@ -922,6 +934,9 @@ function remoteCapacityWaitingMessage(providers) {
   if (providerSet.has("vast")) {
     return "Waiting for Vast.ai instance";
   }
+  if (providerSet.has("colab")) {
+    return "Waiting for Google Colab runtime";
+  }
   if (providerSet.has("ssh_docker")) {
     return "Waiting for self-hosted worker";
   }
@@ -952,6 +967,15 @@ function remoteExecutionEnvironmentLabel(
       assignment?.execution_location ?? assignment?.environment_id ?? "capacity",
     );
     return `Vast.ai ${destination}`;
+  }
+  if (assignment?.provider === "colab") {
+    const configuration = configurationsById.get(
+      String(assignment?.configuration_id ?? ""),
+    );
+    const gpuType = configuration?.colab?.gpu_type ?? null;
+    return String(
+      assignment?.execution_location ?? (gpuType ? `Colab ${gpuType}` : "Google Colab"),
+    );
   }
   return String(
     assignment?.execution_location ??
@@ -3608,8 +3632,10 @@ function remoteConfiguratorEnvironmentEntries(assignments, configurations) {
     const configurationId = String(assignment?.configuration_id ?? "");
     const configuration = configurationById.get(configurationId);
     const configurationName = String(configuration?.display_name ?? configurationId).trim();
+    const provisionalProvider = PROVISIONAL_CAPACITY_PROVIDERS[assignment?.provider];
     const awaitingCapacity =
-      assignment?.provider === "vast" && environmentId === `vast:${configurationId}`;
+      Boolean(provisionalProvider) &&
+      environmentId === `${assignment?.provider}:${configurationId}`;
     const environmentLabel = remoteExecutionEnvironmentLabel(
       assignment,
       configurationById,
@@ -3623,7 +3649,7 @@ function remoteConfiguratorEnvironmentEntries(assignments, configurations) {
       initialState: awaitingCapacity
         ? {
             phase: STATE_SETUP,
-            statusMessage: "Waiting for Vast.ai setup",
+            statusMessage: `Waiting for ${provisionalProvider.label} setup`,
           }
         : {
             phase: STATE_SETUP,
@@ -4651,7 +4677,7 @@ function registerRemoteConfiguratorPlan(promptId, assignments, configurations) {
 }
 
 /**
- * Replace one provisional Vast configuration lane with its concrete lease lane.
+ * Replace one provisional Vast or Colab configuration lane with its concrete lane.
  * @param {Record<string, any>} panel
  * @param {Record<string, any>} promptState
  * @param {string} concreteEnvironmentId
@@ -4663,14 +4689,18 @@ function promoteProvisionalVastEnvironment(
   concreteEnvironmentId,
 ) {
   const provisionalEnvironmentIds = Object.values(panel?.assignments ?? {})
-    .filter((assignment) => assignment?.provider === "vast")
-    .map((assignment) => `vast:${String(assignment?.configuration_id ?? "")}`)
+    .filter((assignment) => PROVISIONAL_CAPACITY_PROVIDERS[assignment?.provider])
+    .map((assignment) => ({
+      environmentId: `${assignment.provider}:${String(assignment?.configuration_id ?? "")}`,
+      suffixPattern: PROVISIONAL_CAPACITY_PROVIDERS[assignment.provider].suffixPattern,
+    }))
     .filter(
-      (environmentId) =>
+      ({ environmentId, suffixPattern }) =>
         panel.environmentRows.has(environmentId) &&
-        /^\d+$/.test(concreteEnvironmentId.slice(environmentId.length + 1)) &&
+        suffixPattern.test(concreteEnvironmentId.slice(environmentId.length + 1)) &&
         concreteEnvironmentId.startsWith(`${environmentId}:`),
     )
+    .map(({ environmentId }) => environmentId)
     .sort((left, right) => right.length - left.length);
   const provisionalEnvironmentId = provisionalEnvironmentIds[0];
   if (!provisionalEnvironmentId) {
@@ -6922,6 +6952,8 @@ function handleModalStatus(event) {
         detail.status_message ??
         (executionProvider === "vast"
           ? "Starting Vast.ai component"
+          : executionProvider === "colab"
+            ? "Starting Google Colab component"
           : executionProvider === "ssh_docker"
             ? "Starting self-hosted component"
             : executionProvider === "modal"
@@ -6990,6 +7022,8 @@ function handleModalStatus(event) {
           detail.status_message ??
           (executionProvider === "vast"
             ? "Waiting for Vast.ai capacity"
+            : executionProvider === "colab"
+              ? "Waiting for Google Colab runtime"
             : executionProvider === "ssh_docker"
               ? "Waiting for self-hosted capacity"
               : executionProvider === "modal"

@@ -146,6 +146,8 @@ class RemoteExecutorRouterClient:
                 ),
                 worker_image=_vast_payload_value(payload, "vast_worker_image"),
             ).executor()
+        if provider == "colab":
+            return _colab_executor_for_payload(payload)
         if provider != "ssh_docker":
             raise ValueError(f"Unsupported remote execution provider {provider!r}.")
 
@@ -234,6 +236,26 @@ async def _execute_client_payload_async(
 
 
 _REMOTE_EXECUTOR_CLIENT_FACTORY: Callable[[], RemoteExecutorClient] = RemoteExecutorRouterClient
+
+
+def _colab_executor_for_payload(payload: Mapping[str, Any]) -> RemoteExecutorClient:
+    """Build the Colab executor with the queue-time runtime expectations."""
+    from pathlib import Path
+
+    from .colab_models import ColabTorchSource
+    from .colab_service import ColabService
+    from .settings import get_settings
+
+    service = ColabService.from_environment(
+        get_settings(),
+        repo_root=Path(__file__).resolve().parent,
+        runtime_fingerprint=_vast_payload_value(payload, "colab_runtime_fingerprint"),
+    )
+    torch_source = ColabTorchSource(
+        _vast_payload_value(payload, "colab_torch_source")
+        or ColabTorchSource.COLAB.value
+    )
+    return service.executor(torch_source)
 
 
 def _vast_payload_value(payload: Mapping[str, Any], key: str) -> str | None:

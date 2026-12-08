@@ -55,6 +55,7 @@ try:
     )
     from .progressive_preview_node import RemoteProgressivePreview
     from .remote_configuration_nodes import (
+        ColabConfiguration,
         ModalConfiguration,
         R2StorageConfiguration,
         RemoteExecutionConfigurator,
@@ -73,6 +74,7 @@ except ModuleNotFoundError:  # pragma: no cover - used during local non-Comfy im
     ModalLLM = None  # type: ignore[assignment]
     ModalUniversalExecutor = None  # type: ignore[assignment]
     RemoteProgressivePreview = None  # type: ignore[assignment]
+    ColabConfiguration = None  # type: ignore[assignment]
     ModalConfiguration = None  # type: ignore[assignment]
     R2StorageConfiguration = None  # type: ignore[assignment]
     RemoteExecutionConfigurator = None  # type: ignore[assignment]
@@ -108,6 +110,7 @@ else:
                 ModalLLM,
                 ModalConfiguration,
                 VastConfiguration,
+                ColabConfiguration,
                 SshConfiguration,
                 R2StorageConfiguration,
                 SynchronizeFolder,
@@ -122,6 +125,7 @@ else:
 
 
 __all__ = [
+    "ColabConfiguration",
     "ComfyModalSyncExtension",
     "ModalArtifactFinalizer",
     "ModalEndpointChat",

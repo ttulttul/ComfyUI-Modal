@@ -60,7 +60,13 @@ if __package__:
         _MODAL_GPU_VRAM_GB,
     )
     from .remote_configuration_nodes import compile_remote_configuration_set
+    from .colab_scheduling import (
+        configured_colab_service,
+        colab_candidate_environment,
+        prepare_selected_colab_capacity,
+    )
     from .remote_configurations import (
+        ColabRemoteConfiguration,
         ModalRemoteConfiguration,
         RemoteConfiguration,
         RemoteConfigurationSet,
@@ -135,7 +141,13 @@ else:  # pragma: no cover - flat import inside the Modal container.
         _MODAL_GPU_VRAM_GB,
     )
     from remote_configuration_nodes import compile_remote_configuration_set
+    from colab_scheduling import (
+        configured_colab_service,
+        colab_candidate_environment,
+        prepare_selected_colab_capacity,
+    )
     from remote_configurations import (
+        ColabRemoteConfiguration,
         ModalRemoteConfiguration,
         RemoteConfiguration,
         RemoteConfigurationSet,
@@ -814,6 +826,10 @@ def _plan_configured_component_execution(
         configuration_set,
         settings,
     )
+    colab_service, colab_unavailable_reason = configured_colab_service(
+        configuration_set,
+        settings,
+    )
     requirements_by_component = _configured_component_requirements(
         components=components,
         prompt=prompt,
@@ -834,6 +850,8 @@ def _plan_configured_component_execution(
         vast_service=vast_service,
         vast_unavailable_reason=vast_unavailable_reason,
         occupied_environment_ids=occupied_environment_ids,
+        colab_service=colab_service,
+        colab_unavailable_reason=colab_unavailable_reason,
     )
     if _reclaim_idle_configured_ssh_capacity(
         configuration_set=configuration_set,
@@ -849,6 +867,8 @@ def _plan_configured_component_execution(
             vast_service=vast_service,
             vast_unavailable_reason=vast_unavailable_reason,
             occupied_environment_ids=occupied_environment_ids,
+            colab_service=colab_service,
+            colab_unavailable_reason=colab_unavailable_reason,
         )
     _apply_historical_execution_estimates(
         components=components,
@@ -904,7 +924,14 @@ def _plan_configured_component_execution(
         status_callback=status_callback,
         environment_status_callback=environment_status_callback,
     )
-    if plan_callback is not None and vast_leases:
+    colab_leases = prepare_selected_colab_capacity(
+        assignments=assignments,
+        configuration_set=configuration_set,
+        colab_service=colab_service,
+        status_callback=status_callback,
+        environment_status_callback=environment_status_callback,
+    )
+    if plan_callback is not None and (vast_leases or colab_leases):
         plan_callback(
             _planned_execution_assignments_payload(
                 assignments,
@@ -913,6 +940,7 @@ def _plan_configured_component_execution(
                 ssh_hosts_by_id=ssh_hosts_by_id,
                 vast_quotes=vast_quotes,
                 vast_leases_by_environment=vast_leases,
+                colab_leases_by_environment=colab_leases,
             ),
             safe_configurations,
         )
@@ -924,6 +952,8 @@ def _plan_configured_component_execution(
         ssh_hosts_by_id=ssh_hosts_by_id,
         vast_service=vast_service,
         vast_leases_by_environment=vast_leases,
+        colab_service=colab_service,
+        colab_leases_by_environment=colab_leases,
         resolved_llm_profiles=dict(resolved_llm_profiles or {}),
     )
 
@@ -1040,6 +1070,8 @@ def _configured_candidate_environments(
     vast_service: VastService | None,
     vast_unavailable_reason: str | None,
     occupied_environment_ids: frozenset[str] = frozenset(),
+    colab_service: Any | None = None,
+    colab_unavailable_reason: str | None = None,
 ) -> tuple[
     dict[str, list[EnvironmentSchedulingState]],
     dict[tuple[str, str], VastProfileQuote],
@@ -1051,6 +1083,15 @@ def _configured_candidate_environments(
     vast_quotes: dict[tuple[str, str], VastProfileQuote] = {}
     for component_id, requirements in requirements_by_component.items():
         for configuration in configuration_set.capacity_configurations:
+            if isinstance(configuration, ColabRemoteConfiguration):
+                candidates[component_id].append(
+                    colab_candidate_environment(
+                        configuration,
+                        colab_service=colab_service,
+                        unavailable_reason=colab_unavailable_reason,
+                    )
+                )
+                continue
             state, quote = _configured_candidate_environment(
                 configuration=configuration,
                 requirements=requirements,

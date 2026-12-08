@@ -9,7 +9,17 @@ from typing import Any
 from comfy_api.latest import _io as io
 
 if __package__:
+    from .colab_models import (
+        COLAB_DEFAULT_IDLE_RETENTION_MINUTES,
+        COLAB_DEFAULT_USD_PER_COMPUTE_UNIT,
+        COLAB_GPU_TYPES,
+        COLAB_MAXIMUM_IDLE_RETENTION_MINUTES,
+        COLAB_MAXIMUM_INSTANCES,
+        ColabResourceProfile,
+        ColabTorchSource,
+    )
     from .remote_configurations import (
+        ColabRemoteConfiguration,
         ModalRemoteConfiguration,
         RemoteConfiguration,
         RemoteConfigurationSet,
@@ -32,7 +42,17 @@ if __package__:
     )
     from .vast_config_node import VastAILeaseConfiguration, profile_from_inputs
 else:  # pragma: no cover - direct ComfyUI loading fallback.
+    from colab_models import (
+        COLAB_DEFAULT_IDLE_RETENTION_MINUTES,
+        COLAB_DEFAULT_USD_PER_COMPUTE_UNIT,
+        COLAB_GPU_TYPES,
+        COLAB_MAXIMUM_IDLE_RETENTION_MINUTES,
+        COLAB_MAXIMUM_INSTANCES,
+        ColabResourceProfile,
+        ColabTorchSource,
+    )
     from remote_configurations import (
+        ColabRemoteConfiguration,
         ModalRemoteConfiguration,
         RemoteConfiguration,
         RemoteConfigurationSet,
@@ -63,6 +83,7 @@ REMOTE_EXECUTION_CONFIGURATOR_NODE_ID = "RemoteExecutionConfigurator"
 MODAL_REMOTE_CONFIGURATION_NODE_ID = "ModalRemoteConfiguration"
 VAST_REMOTE_CONFIGURATION_NODE_ID = "VastRemoteConfiguration"
 SSH_REMOTE_CONFIGURATION_NODE_ID = "SshRemoteConfiguration"
+COLAB_REMOTE_CONFIGURATION_NODE_ID = "ColabRemoteConfiguration"
 R2_STORAGE_CONFIGURATION_NODE_ID = "R2StorageBackingConfiguration"
 SYNCHRONIZE_FOLDER_CONFIGURATION_NODE_ID = "SynchronizeFolderConfiguration"
 REMOTE_CONFIGURATION_INPUT_GROUP = "configurations"
@@ -75,6 +96,7 @@ REMOTE_CONFIGURATION_NODE_IDS = frozenset(
         MODAL_REMOTE_CONFIGURATION_NODE_ID,
         VAST_REMOTE_CONFIGURATION_NODE_ID,
         SSH_REMOTE_CONFIGURATION_NODE_ID,
+        COLAB_REMOTE_CONFIGURATION_NODE_ID,
         R2_STORAGE_CONFIGURATION_NODE_ID,
         SYNCHRONIZE_FOLDER_CONFIGURATION_NODE_ID,
     }
@@ -104,8 +126,8 @@ class R2StorageConfiguration(StorageBackingConfigurationNode):
             display_name="R2 Storage Configuration",
             category="Remote Execution/Configuration/Storage",
             description=(
-                "Provide a shared Cloudflare R2 backing cache to Vast.ai and SSH "
-                "targets. Use Login on the node to authorize Cloudflare without "
+                "Provide a shared Cloudflare R2 backing cache to Vast.ai, Google "
+                "Colab, and SSH targets. Use Login on the node to authorize Cloudflare without "
                 "executing the workflow."
             ),
             inputs=_r2_storage_inputs(),
@@ -427,6 +449,116 @@ class SshConfiguration(io.ComfyNode):
         return io.NodeOutput(ssh_configuration_from_inputs(configuration_id, inputs))
 
 
+class ColabConfiguration(io.ComfyNode):
+    """Declare one workflow-scoped Google Colab GPU pool."""
+
+    @classmethod
+    def define_schema(cls) -> io.Schema:
+        """Expose the Colab accelerator, pool size, and spending controls."""
+        return io.Schema(
+            node_id=COLAB_REMOTE_CONFIGURATION_NODE_ID,
+            display_name="Google Colab Configuration",
+            category="Remote Execution/Configuration",
+            description=(
+                "Contribute one Google Colab GPU runtime pool to a Remote Execution "
+                "Configurator. Runtimes are allocated with the Colab CLI (`colab`), "
+                "which must be installed and signed in on this machine; usage is "
+                "billed in Colab compute units."
+            ),
+            inputs=_colab_inputs(),
+            outputs=[RemoteConfigurationType.Output()],
+            hidden=[io.Hidden.unique_id],
+            is_experimental=True,
+        )
+
+    @classmethod
+    def execute(cls, **inputs: Any) -> io.NodeOutput:
+        """Build one validated Google Colab configuration value."""
+        configuration_id = _hidden_unique_id(cls) or str(
+            inputs.pop("unique_id", "colab-configuration")
+        )
+        return io.NodeOutput(colab_configuration_from_inputs(configuration_id, inputs))
+
+
+def _colab_inputs() -> list[io.Input]:
+    """Return the Colab node's primary and advanced widgets."""
+    return [
+        io.String.Input(
+            "configuration_name",
+            default="colab-default",
+            tooltip="Unique workflow-local name for this Colab runtime pool.",
+        ),
+        io.Combo.Input(
+            "gpu_type",
+            options=list(COLAB_GPU_TYPES),
+            default="L4",
+            tooltip=(
+                "Colab accelerator to allocate. Availability depends on your Colab "
+                "plan; H100 and G4 currently require Colab Pro+."
+            ),
+        ),
+        io.Int.Input(
+            "instance_count",
+            default=1,
+            min=1,
+            max=COLAB_MAXIMUM_INSTANCES,
+            step=1,
+            tooltip="Maximum concurrent Colab runtimes for this pool.",
+        ),
+        io.Float.Input(
+            "idle_retention_minutes",
+            default=COLAB_DEFAULT_IDLE_RETENTION_MINUTES,
+            min=0.0,
+            max=COLAB_MAXIMUM_IDLE_RETENTION_MINUTES,
+            step=1.0,
+            tooltip=(
+                "Keep an idle runtime this many minutes after its last activity, "
+                "then stop it. Colab bills compute units while it runs."
+            ),
+        ),
+        io.Boolean.Input(
+            "high_mem",
+            default=False,
+            advanced=True,
+            tooltip=(
+                "Request Colab's high-RAM machine shape (Colab Pro or Pro+). "
+                "Ignored for accelerators with a single shape."
+            ),
+        ),
+        io.String.Input(
+            "compute_units_per_hour",
+            default="Auto",
+            advanced=True,
+            tooltip=(
+                "Use Auto for this extension's measured estimate, or enter the rate "
+                "`colab usage` reports for this GPU."
+            ),
+        ),
+        io.Float.Input(
+            "usd_per_compute_unit",
+            default=COLAB_DEFAULT_USD_PER_COMPUTE_UNIT,
+            min=0.0,
+            max=10.0,
+            step=0.001,
+            advanced=True,
+            tooltip=(
+                "USD value of one compute unit for cost-aware planning. Use 0 when "
+                "your subscription's units are already paid for."
+            ),
+        ),
+        io.Combo.Input(
+            "torch_source",
+            options=[source.value for source in ColabTorchSource],
+            default=ColabTorchSource.COLAB.value,
+            advanced=True,
+            tooltip=(
+                "colab reuses Colab's preinstalled PyTorch (fastest setup). pinned "
+                "installs the same PyTorch build Modal and Vast.ai workers use."
+            ),
+        ),
+    ]
+
+
 class RemoteExecutionConfigurator(io.ComfyNode):
     """Anchor and validate the complete remote capacity declaration."""
 
@@ -444,7 +576,7 @@ class RemoteExecutionConfigurator(io.ComfyNode):
             display_name="Remote Execution Configurator",
             category="Remote Execution/Configuration",
             description=(
-                "Collect the Modal, Vast.ai, and SSH capacity pools, shared "
+                "Collect the Modal, Vast.ai, Google Colab, and SSH capacity pools, shared "
                 "storage backings, and synchronized folders available to this "
                 "workflow's remote execution planner."
             ),
@@ -507,6 +639,54 @@ def vast_configuration_from_inputs(
         display_name=profile.profile_name,
         profile=profile,
     )
+
+
+def colab_configuration_from_inputs(
+    configuration_id: str,
+    inputs: Mapping[str, Any],
+) -> ColabRemoteConfiguration:
+    """Build one Google Colab configuration from queued widget inputs."""
+    profile = ColabResourceProfile(
+        profile_id=str(configuration_id).strip(),
+        profile_name=str(inputs.get("configuration_name") or "colab-default").strip(),
+        gpu_type=str(inputs.get("gpu_type") or "L4"),
+        high_mem=bool(inputs.get("high_mem", False)),
+        maximum_instances=int(inputs.get("instance_count", 1)),
+        idle_retention_seconds=float(
+            inputs.get("idle_retention_minutes", COLAB_DEFAULT_IDLE_RETENTION_MINUTES)
+        )
+        * 60.0,
+        compute_units_per_hour=_optional_compute_unit_rate(
+            inputs.get("compute_units_per_hour")
+        ),
+        usd_per_compute_unit=float(
+            inputs.get("usd_per_compute_unit", COLAB_DEFAULT_USD_PER_COMPUTE_UNIT)
+        ),
+        torch_source=ColabTorchSource(
+            str(inputs.get("torch_source") or ColabTorchSource.COLAB.value)
+        ),
+    )
+    return ColabRemoteConfiguration(
+        configuration_id=profile.profile_id,
+        display_name=profile.profile_name,
+        profile=profile,
+    )
+
+
+def _optional_compute_unit_rate(value: Any) -> float | None:
+    """Parse Auto or a positive compute-unit hourly rate."""
+    normalized = str(value if value is not None else "").strip()
+    if not normalized or normalized.casefold() in {"auto", "any"}:
+        return None
+    try:
+        rate = float(normalized)
+    except ValueError as exc:
+        raise ValueError(
+            "compute_units_per_hour must be Auto or a positive number."
+        ) from exc
+    if rate <= 0:
+        raise ValueError("compute_units_per_hour must be Auto or a positive number.")
+    return rate
 
 
 def ssh_configuration_from_inputs(
@@ -731,6 +911,8 @@ def _configuration_from_prompt_node(
         return vast_configuration_from_inputs(node_id, inputs)
     if class_type == SSH_REMOTE_CONFIGURATION_NODE_ID:
         return ssh_configuration_from_inputs(node_id, inputs)
+    if class_type == COLAB_REMOTE_CONFIGURATION_NODE_ID:
+        return colab_configuration_from_inputs(node_id, inputs)
     if class_type == R2_STORAGE_CONFIGURATION_NODE_ID:
         return r2_storage_configuration_from_inputs(node_id, inputs)
     if class_type == SYNCHRONIZE_FOLDER_CONFIGURATION_NODE_ID:
@@ -776,6 +958,8 @@ def _hidden_unique_id(node_class: type[io.ComfyNode]) -> str | None:
 
 
 __all__ = [
+    "COLAB_REMOTE_CONFIGURATION_NODE_ID",
+    "ColabConfiguration",
     "MODAL_REMOTE_CONFIGURATION_NODE_ID",
     "ModalConfiguration",
     "REMOTE_CONFIGURATION_IO_TYPE",
@@ -793,6 +977,7 @@ __all__ = [
     "StorageBackingConfigurationNode",
     "VAST_REMOTE_CONFIGURATION_NODE_ID",
     "VastConfiguration",
+    "colab_configuration_from_inputs",
     "compile_remote_configuration_set",
     "configuration_set_from_values",
     "modal_configuration_from_inputs",
