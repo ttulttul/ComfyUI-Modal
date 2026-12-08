@@ -11,7 +11,7 @@ import secrets
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar, Protocol
 from urllib.parse import urlparse
 
 from boto3.exceptions import Boto3Error
@@ -259,6 +259,16 @@ class R2CacheConfiguration:
         return f"{self.key_prefix}/{normalized_sha256[:2]}/{normalized_sha256}"
 
 
+def _with_bearer_token(
+    payload: dict[str, object],
+    bearer_token: str | None,
+) -> dict[str, object]:
+    """Attach a short-lived object-scoped token for caches that authorize by header."""
+    if bearer_token is not None:
+        payload["bearer_token"] = bearer_token
+    return payload
+
+
 @dataclass(frozen=True)
 class R2DownloadRequest:
     """Describe one short-lived verified R2-to-worker download."""
@@ -267,15 +277,19 @@ class R2DownloadRequest:
     allowed_host: str
     sha256: str
     size_bytes: int
+    bearer_token: str | None = field(default=None, repr=False)
 
     def to_dict(self) -> dict[str, object]:
         """Return the credential-sensitive request for protected standard input."""
-        return {
-            "url": self.url,
-            "allowed_host": self.allowed_host,
-            "sha256": self.sha256,
-            "size_bytes": self.size_bytes,
-        }
+        return _with_bearer_token(
+            {
+                "url": self.url,
+                "allowed_host": self.allowed_host,
+                "sha256": self.sha256,
+                "size_bytes": self.size_bytes,
+            },
+            self.bearer_token,
+        )
 
 
 @dataclass(frozen=True)
@@ -284,10 +298,14 @@ class R2WorkerPreflightRequest:
 
     url: str = field(repr=False)
     allowed_host: str
+    bearer_token: str | None = field(default=None, repr=False)
 
-    def to_dict(self) -> dict[str, str]:
+    def to_dict(self) -> dict[str, object]:
         """Return the credential-sensitive request for protected standard input."""
-        return {"url": self.url, "allowed_host": self.allowed_host}
+        return _with_bearer_token(
+            {"url": self.url, "allowed_host": self.allowed_host},
+            self.bearer_token,
+        )
 
 
 @dataclass(frozen=True)
@@ -302,6 +320,7 @@ class R2UploadPlan:
     urls: tuple[str, ...] = field(repr=False)
     part_size_bytes: int | None = None
     upload_id: str | None = field(default=None, repr=False)
+    bearer_token: str | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         """Validate a complete upload plan before sending it remotely."""
@@ -324,15 +343,18 @@ class R2UploadPlan:
 
     def to_dict(self) -> dict[str, object]:
         """Return the credential-sensitive plan for protected standard input."""
-        return {
-            "key": self.key,
-            "sha256": self.sha256,
-            "size_bytes": self.size_bytes,
-            "allowed_host": self.allowed_host,
-            "mode": self.mode,
-            "urls": list(self.urls),
-            "part_size_bytes": self.part_size_bytes,
-        }
+        return _with_bearer_token(
+            {
+                "key": self.key,
+                "sha256": self.sha256,
+                "size_bytes": self.size_bytes,
+                "allowed_host": self.allowed_host,
+                "mode": self.mode,
+                "urls": list(self.urls),
+                "part_size_bytes": self.part_size_bytes,
+            },
+            self.bearer_token,
+        )
 
 
 @dataclass(frozen=True)
@@ -375,9 +397,45 @@ class R2UploadResult:
         return cls(parts=tuple(parts))
 
 
+class BackingCacheClient(Protocol):
+    """Content-addressed shared cache that hands workers single-object grants."""
+
+    display_name: ClassVar[str]
+
+    @property
+    def write_back_mode(self) -> str:
+        """Return idle-background async or read-only off behavior."""
+
+    def validate_bucket_access(self) -> None:
+        """Verify the controller can use the configured bucket."""
+
+    def worker_preflight_request(self) -> R2WorkerPreflightRequest:
+        """Return a read-only probe that proves a worker can reach the cache."""
+
+    def download_request(self, sha256: str, size_bytes: int) -> R2DownloadRequest | None:
+        """Return a worker download grant when the exact object is cached."""
+
+    def prepare_upload(
+        self,
+        sha256: str,
+        size_bytes: int,
+        *,
+        force: bool = False,
+    ) -> R2UploadPlan | None:
+        """Return a worker upload grant unless the exact object is cached."""
+
+    def complete_upload(self, plan: R2UploadPlan, result: R2UploadResult) -> None:
+        """Publish and verify one finished worker upload."""
+
+    def abort_upload(self, plan: R2UploadPlan) -> None:
+        """Best-effort clean up one unfinished worker upload."""
+
+
 @dataclass
 class R2CacheClient:
     """Use Cloudflare R2 as a content-addressed backing cache."""
+
+    display_name: ClassVar[str] = "Cloudflare R2"
 
     configuration: R2CacheConfiguration
     s3_client: Any | None = field(default=None, repr=False)

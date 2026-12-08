@@ -19,6 +19,7 @@
 !/colab_scheduling.py
 !/colab_service.py
 !/colab_ssh.py
+!/gcs_cache.py
 !/cloud_app_guard.py
 !/cloud_comfy_bootstrap.py
 !/cloud_container_placement.py

@@ -1,5 +1,14 @@
 # Learnings
 
+## 2026-12-08: Google Cloud Storage cache through the Colab sign-in
+
+- The Colab CLI 0.8.1 requests `cloud-platform` alongside `colaboratory` and `drive.file` (`colab_cli/auth.py` `PUBLIC_SCOPES`), so its keyring token can call Cloud Storage, Resource Manager and STS directly. Verified with a real account: listing projects, reading bucket metadata and billing status all worked with that token.
+- Credential Access Boundary downscoping accepts an end-user OAuth access token as the subject token, even though Google's docs only show service accounts. Verified live: STS returned HTTP 200, and the narrowed token got 404 on its one allowed (absent) object but 403 on any other object and on bucket listing. An exact `resource.name == 'projects/_/buckets/B/objects/K'` condition works; the docs only show `startsWith`.
+- User credentials cannot sign V4 URLs (that needs a service account or `signBlob`), so GCS grants are bearer tokens rather than presigned URLs. The R2 request types gained an optional `bearer_token`, which the worker materializer sends as `Authorization` after rejecting whitespace or non-printable characters. GCS takes single PUTs up to 5 TiB, so GCS uploads never use multipart.
+- Writes use `roles/storage.objectUser` rather than `objectCreator`, because replacing a corrupt object needs `storage.objects.delete`. The condition still pins the grant to one object.
+- `colab auth` (Drive/GCP credential propagation into a runtime) needs a person to approve in a browser per runtime and reads `/dev/tty`, so it cannot be automated. The controller-side token exchange avoids it entirely.
+- The token is minted by running the CLI's own interpreter (found from the `colab` script's shebang) with `colab_cli.auth.get_credentials`, with stdin at `/dev/null` so a signed-out CLI fails fast instead of starting an interactive login.
+
 ## 2026-12-08: Hold the Colab runtime busy while its assets upload
 
 - Symptom: Colab runs never copied files from the remote `output` folder back, unlike Modal. The ComfyUI log showed that no Colab prompt had executed at all. All three L4 attempts that day got a ready worker, then started uploading the workflow's 13 GB diffusion model. About 2.5 minutes in, the idle reaper logged "Stopping idle Colab runtime … after 120s retention" and the upload died with `VastSshError … exit status 255`. The queue route returned an error and the prompt never reached the GPU, so there were no outputs to capture. An earlier note here claiming a full end-to-end run was wrong.

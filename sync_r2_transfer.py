@@ -1,4 +1,4 @@
-"""Idle-gated, deduplicated Cloudflare R2 write-back coordination."""
+"""Idle-gated, deduplicated shared-cache (Cloudflare R2 or GCS) write-back coordination."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from typing import Any, Callable, Protocol
 
 if __package__:
     from .r2_cache import (
+        BackingCacheClient,
         R2CacheClient,
         R2CacheError,
         R2DownloadRequest,
@@ -29,7 +30,13 @@ if __package__:
         _format_indexed_asset_status,
     )
 else:  # pragma: no cover - flat import inside the Modal container.
-    from r2_cache import R2CacheClient, R2CacheError, R2DownloadRequest, R2UploadPlan
+    from r2_cache import (
+        BackingCacheClient,
+        R2CacheClient,
+        R2CacheError,
+        R2DownloadRequest,
+        R2UploadPlan,
+    )
     from sync_protocols import (
         CancellationCheck,
         CancellableR2WriteBackBackend,
@@ -244,9 +251,14 @@ class R2TransferManager:
 
     _host: R2TransferHost
     volume: Any
-    r2_cache: R2CacheClient | None = None
+    r2_cache: BackingCacheClient | None = None
     cancellation_check: CancellationCheck | None = None
     r2_writeback_activity: Callable[[], AbstractContextManager[None]] | None = None
+
+    @property
+    def _cache_name(self) -> str:
+        """Return the user-facing name of the configured shared cache."""
+        return str(getattr(self.r2_cache, "display_name", "Cloudflare R2"))
 
     def preflight_r2_access(
         self,
@@ -263,13 +275,13 @@ class R2TransferManager:
         destination = self._host._destination_label()
         _emit_sync_status(
             status_callback,
-            f"Checking Cloudflare R2 access from {destination}",
+            f"Checking {self._cache_name} access from {destination}",
         )
         try:
             request = self.r2_cache.worker_preflight_request()
         except (R2CacheError, OSError, RuntimeError, TypeError, ValueError) as exc:
             raise R2CacheError(
-                "Cloudflare R2 controller validation failed before the worker "
+                f"{self._cache_name} controller validation failed before the worker "
                 f"preflight: {exc}"
             ) from exc
         try:
@@ -280,7 +292,7 @@ class R2TransferManager:
         except InterruptedError as exc:
             self._host._raise_if_cancelled()
             raise R2CacheError(
-                f"Cloudflare R2 worker preflight was interrupted for {destination}."
+                f"{self._cache_name} worker preflight was interrupted for {destination}."
             ) from exc
         except (R2CacheError, OSError, RuntimeError, TypeError, ValueError) as exc:
             diagnostic = str(exc)
@@ -292,12 +304,13 @@ class R2TransferManager:
                 else ""
             )
             raise R2CacheError(
-                f"Cloudflare R2 is reachable from the controller but not from "
+                f"{self._cache_name} is reachable from the controller but not from "
                 f"{destination}.{hint} Safe worker diagnostic: {diagnostic}"
             ) from exc
         self._host._raise_if_cancelled()
         logger.info(
-            "Validated Cloudflare R2 access from %s before asset transfer.",
+            "Validated %s access from %s before asset transfer.",
+            self._cache_name,
             destination,
         )
 
@@ -319,7 +332,7 @@ class R2TransferManager:
                 _format_indexed_asset_status(
                     spec.local_path.name,
                     action="Downloading asset",
-                    location="from Cloudflare R2",
+                    location=f"from {self._cache_name}",
                     item_index=spec.status_current,
                     total_items=spec.status_total,
                 ),
@@ -335,8 +348,9 @@ class R2TransferManager:
             raise SyncCancelledError("Remote workflow preparation was cancelled.") from exc
         except (R2CacheError, OSError, RuntimeError, TypeError, ValueError) as exc:
             logger.warning(
-                "Cloudflare R2 materialization failed for SHA-256 %s; "
+                "%s materialization failed for SHA-256 %s; "
                 "falling back to the existing upload path: %s",
+                self._cache_name,
                 spec.sha256,
                 exc,
             )
@@ -347,11 +361,12 @@ class R2TransferManager:
         self._host._store_sync_record(
             sync_key=spec.sync_key,
             remote_path=spec.remote_path,
-            source_description=f"Cloudflare R2 SHA-256 {spec.sha256}",
+            source_description=f"{self._cache_name} SHA-256 {spec.sha256}",
         )
         logger.info(
-            "Materialized SHA-256 %s from Cloudflare R2 at %s.",
+            "Materialized SHA-256 %s from %s at %s.",
             spec.sha256,
+            self._cache_name,
             spec.remote_path,
         )
         return _R2MaterializationOutcome(
@@ -461,7 +476,7 @@ class R2TransferManager:
                         "R2 write-back yielded before completion."
                     )
                 self.r2_cache.complete_upload(plan, result)
-                logger.info("Wrote SHA-256 %s back to Cloudflare R2.", sha256)
+                logger.info("Wrote SHA-256 %s back to %s.", sha256, self._cache_name)
         except (InterruptedError, R2WriteBackCancelled) as exc:
             if plan is not None:
                 self.r2_cache.abort_upload(plan)
@@ -469,7 +484,12 @@ class R2TransferManager:
         except (R2CacheError, OSError, RuntimeError, TypeError, ValueError) as exc:
             if plan is not None:
                 self.r2_cache.abort_upload(plan)
-            logger.warning("Cloudflare R2 write-back failed for SHA-256 %s: %s", sha256, exc)
+            logger.warning(
+                "%s write-back failed for SHA-256 %s: %s",
+                self._cache_name,
+                sha256,
+                exc,
+            )
 
     def wait_for_r2_writebacks(self) -> None:
         """Wait for this engine's currently scheduled R2 writes to finish."""

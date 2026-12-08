@@ -296,7 +296,7 @@ For offline development and CI, a local API simulator stands in for the live ser
 
 Google Colab capacity is declared with one or more **Google Colab Configuration** nodes connected to the configurator. Each node names a pool, picks one Colab accelerator (`T4`, `L4`, `A100`, `G4`, or `H100`), and sets how many runtimes may run at once and how long an idle runtime is kept. The controller drives the official [Colab CLI](https://github.com/googlecolab/google-colab-cli): `colab new` allocates a runtime, `colab ssh --proxy-mode` carries every command and the worker relay, and `colab stop` releases it.
 
-Click **Login to Google Colab** on the node. If the CLI is not installed, the node first installs `google-colab-cli` into a private virtual environment under `<ComfyUI user directory>/comfyui-modal/colab-cli/`. It uses `uv` when available, or ComfyUI's own Python when that is 3.12 or newer. Your global tools and ComfyUI's environment are left alone. The node then opens Google's sign-in page in a popup. After you approve access, Google shows an authorization code; paste it into the dialog on the node. The code goes straight to the waiting `colab` process, which stores the token in your OS keyring exactly as `colab` does on its own. This extension never sees or stores the token. A queued workflow also installs the CLI on demand, but only the Login button can sign in.
+Click **Login to Google Colab** on the node. If the CLI is not installed, the node first installs `google-colab-cli` into a private virtual environment under `<ComfyUI user directory>/comfyui-modal/colab-cli/`. It uses `uv` when available, or ComfyUI's own Python when that is 3.12 or newer. Your global tools and ComfyUI's environment are left alone. The node then opens Google's sign-in page in a popup. After you approve access, Google shows an authorization code; paste it into the dialog on the node. The code goes straight to the waiting `colab` process, which stores the token in your OS keyring exactly as `colab` does on its own. This extension never stores the token; only the optional Google Cloud Storage cache (below) borrows short-lived access tokens from the CLI, in memory. A queued workflow also installs the CLI on demand, but only the Login button can sign in.
 
 Once you are signed in, the same button reads **Sign out of Colab (your account)**. Clicking it asks for confirmation, stops every Colab runtime this ComfyUI started, then runs `colab logout`. Runtimes are stopped first because `colab logout` leaves them running, and a signed-out CLI could no longer stop them, so they would keep spending compute units. Sign-out is refused while a workflow is running on a Colab runtime. The token is shared through the OS keyring, so signing out also signs out any other ComfyUI or terminal on this computer that uses the Colab CLI.
 
@@ -637,6 +637,20 @@ The first ordinary cache miss populates R2 automatically. To seed known files or
 ```bash
 uv run python scripts/prewarm_r2_cache.py /path/to/models /path/to/custom-file.safetensors
 ```
+
+### Optional Google Cloud Storage Model Cache
+
+A Google Cloud Storage bucket can serve as the shared model cache instead of Cloudflare R2. It is the natural choice with Google Colab: it needs no second login, because the Colab CLI's Google sign-in already carries the `cloud-platform` OAuth scope, and a Colab runtime downloads from a bucket over Google's own network instead of over SSH from your machine. Colab runtimes themselves keep nothing between sessions, so without a cache every new runtime re-uploads every model.
+
+Add **Google Cloud Storage Configuration**, connect it to the same **Remote Execution Configurator** as your capacity nodes, and fill in the **project ID** and **bucket**. Both start empty. The bucket must already exist in that project, under the same Google account you signed in to Colab with; for Colab, a `US` multi-region Standard bucket avoids transfer charges to the runtimes:
+
+```bash
+gcloud storage buckets create gs://YOUR-BUCKET --project YOUR-PROJECT --location US
+```
+
+The cache behaves exactly like R2: on a miss the worker falls back to the normal upload, files new to the bucket are written back during idle time (**Cache policy** `async`, or `off` for read-only), and objects live under the content-addressed **key prefix** `comfy-modal-cache/v1/blobs/sha256/<sha256>`, so they never collide with anything else in the bucket. A configurator accepts one shared cache: R2 or Google Cloud Storage, not both. The cache serves Vast.ai and SSH targets too, but they download across the public internet and Google bills egress for that.
+
+How authorization stays narrow: the controller asks the Colab CLI's own Python for a short-lived access token (about an hour) and keeps it in memory only. For each transfer it exchanges that token at Google's Security Token Service for a [Credential Access Boundary](https://cloud.google.com/iam/docs/downscoping-short-lived-credentials) token that can read (`roles/storage.objectViewer`) or write (`roles/storage.objectUser`) exactly one object, and sends only that narrowed token to the worker over the materializer's protected standard input. A worker can never list the bucket or touch another object. Before the first transfer the controller checks that the bucket belongs to the configured project, and the worker proves it can reach the bucket by reading an absent probe object. If the Colab CLI is not installed or signed in, queuing fails with a message to click **Login** on a Google Colab Configuration node.
 
 ## Configuration
 

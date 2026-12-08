@@ -41,7 +41,7 @@ if __package__:
     )
     from .huggingface_assets import HuggingFaceAssetRegistry
     from .huggingface_discovery import HuggingFaceAssetDiscovery
-    from .r2_cache import R2CacheClient
+    from .r2_cache import BackingCacheClient, R2CacheClient
     from .runtime_environment import (
         build_vast_runtime_identity,
         custom_node_runtime_packages,
@@ -84,7 +84,7 @@ else:  # pragma: no cover - direct debugging imports.
     )
     from huggingface_assets import HuggingFaceAssetRegistry
     from huggingface_discovery import HuggingFaceAssetDiscovery
-    from r2_cache import R2CacheClient
+    from r2_cache import BackingCacheClient, R2CacheClient
     from runtime_environment import (
         build_vast_runtime_identity,
         custom_node_runtime_packages,
@@ -119,7 +119,7 @@ class ColabService:
     registry: ColabLeaseRegistry
     runtime_fingerprint: str
     identity_file: Path | None = None
-    r2_cache: R2CacheClient | None = None
+    r2_cache: BackingCacheClient | None = None
     lease_manager: ColabLeaseManager = field(init=False)
     huggingface_asset_registry: HuggingFaceAssetRegistry = field(init=False)
     huggingface_asset_discovery: HuggingFaceAssetDiscovery = field(init=False)
