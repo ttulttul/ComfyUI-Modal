@@ -6,7 +6,14 @@ const STATUS_ROUTE = "/remote/colab/status";
 const LOGIN_START_ROUTE = "/remote/colab/login/start";
 const LOGIN_COMPLETE_ROUTE = "/remote/colab/login/complete";
 const LOGIN_CANCEL_ROUTE = "/remote/colab/login/cancel";
+const LOGOUT_ROUTE = "/remote/colab/logout";
 const LOGIN_LABEL = "Login to Google Colab";
+// The widget's name is a fixed key. The account appears only in its display
+// label, because names are what serializers and graph sync key values by.
+const ACCOUNT_WIDGET_NAME = "colab_account";
+
+/** The last account status, kept in memory only and never on a node. */
+let accountStatus = null;
 
 /** Return JSON or raise the server's diagnostic. */
 async function requestJson(route, options = {}) {
@@ -32,17 +39,22 @@ function colabNodes() {
   return (app.graph?._nodes ?? []).filter((node) => node.comfyClass === COLAB_NODE_ID);
 }
 
-/** Set the Login button's label on one node. */
+/** Set the account button's display label on one node. */
 function setLoginState(node, label) {
   if (!node?.__colabLoginWidget) return;
-  node.__colabLoginWidget.name = label;
+  node.__colabLoginWidget.label = label;
   app.graph?.setDirtyCanvas?.(true, true);
+}
+
+/** Shorten a long address so the button label fits the node. */
+function shortEmail(email) {
+  return email.length > 24 ? `${email.slice(0, 23)}…` : email;
 }
 
 /** Return the button label for one server status payload. */
 function statusLabel(status) {
   if (status?.connected) {
-    return status.email ? `Colab: Signed in as ${status.email}` : "Colab: Signed in";
+    return status.email ? `Sign out of Colab (${shortEmail(status.email)})` : "Sign out of Google Colab";
   }
   if (status && status.installed === false) {
     return `${LOGIN_LABEL} (installs the Colab CLI)`;
@@ -52,6 +64,7 @@ function statusLabel(status) {
 
 /** Apply one account status to every Colab node, since the account is shared. */
 function applyStatusToAllNodes(status) {
+  accountStatus = status;
   for (const node of colabNodes()) setLoginState(node, statusLabel(status));
 }
 
@@ -204,18 +217,61 @@ async function startColabLogin(node) {
   }
 }
 
+/** Stop this ComfyUI's Colab runtimes and sign the CLI out of Google. */
+async function signOutOfColab(node) {
+  const account = accountStatus?.email ? ` (${accountStatus.email})` : "";
+  const confirmed = window.confirm(
+    `Sign out of Google Colab${account}?\n\nColab runtimes this ComfyUI started will be stopped first.`,
+  );
+  if (!confirmed) return;
+  setLoginState(node, "Colab: Signing out…");
+  try {
+    applyStatusToAllNodes(await postJson(LOGOUT_ROUTE));
+  } catch (error) {
+    setLoginState(node, `Colab: ${String(error?.message ?? error)}`);
+  }
+}
+
+/** Sign in, or sign out when the CLI already holds a Google account. */
+async function onAccountButton(node) {
+  if (node.__colabLoginBusy) return;
+  if (!accountStatus?.connected) {
+    await startColabLogin(node);
+    return;
+  }
+  node.__colabLoginBusy = true;
+  try {
+    await signOutOfColab(node);
+  } finally {
+    node.__colabLoginBusy = false;
+  }
+}
+
+/** Keep the account control out of every serialized form of the node. */
+function stripAccountWidget(serialized) {
+  if (serialized?.widgets_values_named) {
+    delete serialized.widgets_values_named[ACCOUNT_WIDGET_NAME];
+  }
+}
+
 /** Attach the non-serialized Login control to one Colab configuration node. */
 function decorateColabNode(node) {
   if (node?.comfyClass !== COLAB_NODE_ID || node.__colabLoginWidget) return;
   const loginWidget = node.addWidget(
     "button",
-    LOGIN_LABEL,
+    ACCOUNT_WIDGET_NAME,
     null,
-    () => void startColabLogin(node),
+    () => void onAccountButton(node),
     { serialize: false },
   );
   loginWidget.serialize = false;
+  loginWidget.label = accountStatus ? statusLabel(accountStatus) : LOGIN_LABEL;
   node.__colabLoginWidget = loginWidget;
+  const previousOnSerialize = node.onSerialize;
+  node.onSerialize = function onSerialize(serialized) {
+    previousOnSerialize?.call(this, serialized);
+    stripAccountWidget(serialized);
+  };
   void refreshStatus(node);
 }
 

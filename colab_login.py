@@ -172,6 +172,16 @@ class ColabLoginManager:
         logger.info("Colab CLI sign-in finished connected=%s.", status.connected)
         return status
 
+    def logout(self, cli: ColabCli) -> ColabAuthStatus:
+        """Abandon any waiting sign-in and clear the CLI's stored Google token."""
+        self.cancel()
+        result = cli.run(["logout"], timeout_seconds=_STATUS_TIMEOUT_SECONDS, check=False)
+        if result.returncode != 0:
+            detail = _last_meaningful_line(f"{result.stdout}\n{result.stderr}")
+            raise ColabCliError(f"The Colab CLI could not sign out: {detail or 'no output'}")
+        logger.info("Signed out of the Colab CLI.")
+        return ColabAuthStatus(connected=False, detail="Signed out of Google Colab.")
+
     def cancel(self) -> bool:
         """Abandon a waiting sign-in; return whether one was running."""
         with self._lock:
