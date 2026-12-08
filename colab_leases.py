@@ -10,16 +10,27 @@ import secrets
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Iterator, Mapping
 
 if __package__:
-    from .colab_cli import ColabCli, ColabSessionListing, validate_colab_session_name
+    from .colab_cli import (
+        ColabCli,
+        ColabCliError,
+        ColabSessionListing,
+        validate_colab_session_name,
+    )
     from .colab_models import ColabResourceProfile
 else:  # pragma: no cover - direct debugging imports.
-    from colab_cli import ColabCli, ColabSessionListing, validate_colab_session_name
+    from colab_cli import (
+        ColabCli,
+        ColabCliError,
+        ColabSessionListing,
+        validate_colab_session_name,
+    )
     from colab_models import ColabResourceProfile
 
 logger = logging.getLogger(__name__)
@@ -30,6 +41,9 @@ COLAB_SESSION_PREFIX = "comfy"
 _REGISTRY_LOCKS_GUARD = threading.Lock()
 _REGISTRY_LOCKS: dict[Path, threading.RLock] = {}
 _SLOT_LOCKS: dict[tuple[str, str, int], threading.Lock] = {}
+_PREPARING_GUARD = threading.Lock()
+_PREPARING_SESSIONS: dict[str, int] = {}
+_SLOT_LOCK_POLL_SECONDS = 0.25
 _SLUG_PATTERN = re.compile(r"[^a-z0-9]+")
 
 
@@ -251,6 +265,41 @@ class ColabLeaseManager:
                 _SLOT_LOCKS[key] = lock
             return lock
 
+    def acquire_slot_lock(
+        self,
+        profile_id: str,
+        slot: int,
+        cancellation_check: Callable[[], bool] | None = None,
+    ) -> threading.Lock:
+        """Wait for one slot's lock, giving up when the prompt is cancelled.
+
+        Another prompt may hold the slot through a long allocation, so waiting
+        must not block a cancellation of this prompt.
+        """
+        lock = self.slot_lock(profile_id, slot)
+        while not lock.acquire(timeout=_SLOT_LOCK_POLL_SECONDS):
+            if cancellation_check is not None and cancellation_check():
+                raise ColabLeaseCancelledError(
+                    "Cancelled while waiting for another prompt to finish preparing "
+                    f"Colab slot {slot}."
+                )
+        return lock
+
+    @contextmanager
+    def preparing(self, session_name: str) -> Iterator[None]:
+        """Protect one runtime from the reaper while this process sets it up."""
+        with _PREPARING_GUARD:
+            _PREPARING_SESSIONS[session_name] = _PREPARING_SESSIONS.get(session_name, 0) + 1
+        try:
+            yield
+        finally:
+            with _PREPARING_GUARD:
+                remaining = _PREPARING_SESSIONS.get(session_name, 1) - 1
+                if remaining > 0:
+                    _PREPARING_SESSIONS[session_name] = remaining
+                else:
+                    _PREPARING_SESSIONS.pop(session_name, None)
+
     def reusable_lease(
         self,
         profile: ColabResourceProfile,
@@ -280,8 +329,14 @@ class ColabLeaseManager:
         profile: ColabResourceProfile,
         slot: int,
         runtime_fingerprint: str,
+        cancellation_check: Callable[[], bool] | None = None,
     ) -> ColabLeaseRecord:
-        """Create one Colab runtime and record it before any setup runs."""
+        """Create one Colab runtime and record it before any setup runs.
+
+        The record is protected from the reaper for the whole allocation,
+        because `colab sessions` does not list a runtime until `colab new`
+        returns.
+        """
         session_name = colab_session_name(profile, slot)
         now = self.clock()
         lease = ColabLeaseRecord(
@@ -302,19 +357,39 @@ class ColabLeaseManager:
             last_activity_epoch=now,
             idle_deadline_epoch=now + profile.idle_retention_seconds,
         )
-        self.registry.upsert(lease)
-        allocated = False
-        try:
-            self.cli.create_session(
-                session_name,
-                gpu_type=profile.gpu_type,
-                high_mem=profile.effective_high_mem,
-            )
-            allocated = True
-        finally:
-            if not allocated:
-                self.registry.remove(session_name)
+        with self.preparing(session_name):
+            self.registry.upsert(lease)
+            allocated = False
+            try:
+                self.cli.create_session(
+                    session_name,
+                    gpu_type=profile.gpu_type,
+                    high_mem=profile.effective_high_mem,
+                    cancellation_check=cancellation_check,
+                )
+                allocated = True
+            finally:
+                if not allocated:
+                    self._abandon_allocation(session_name)
         return lease
+
+    def _abandon_allocation(self, session_name: str) -> None:
+        """Release a runtime Colab may have assigned before allocation failed.
+
+        A cancelled or timed-out `colab new` can still leave an assignment on
+        the backend, which would bill with nothing tracking it.
+        """
+        self.registry.remove(session_name)
+        try:
+            self.cli.stop_session(session_name)
+        except ColabCliError as exc:
+            logger.error(
+                "Unable to release abandoned Colab runtime session=%s; stop it with "
+                "`colab stop -s %s`: %s",
+                session_name,
+                session_name,
+                exc,
+            )
 
     def mark_ready(
         self,
@@ -394,6 +469,7 @@ class ColabLeaseManager:
             if lease.owner_id == self.owner_id
             and lease.active_invocations == 0
             and lease.idle_deadline_epoch <= now
+            and not _is_preparing(lease.session_name)
         )
 
     def stop_expired(self) -> tuple[str, ...]:
@@ -419,7 +495,11 @@ class ColabLeaseManager:
         live_names = {listing.name for listing in live if listing.name}
         forgotten: list[str] = []
         for lease in self.registry.load():
-            if lease.owner_id != self.owner_id or lease.session_name in live_names:
+            if (
+                lease.owner_id != self.owner_id
+                or lease.session_name in live_names
+                or _is_preparing(lease.session_name)
+            ):
                 continue
             logger.warning(
                 "Colab runtime session=%s is no longer assigned; forgetting it.",
@@ -430,8 +510,19 @@ class ColabLeaseManager:
         return tuple(forgotten)
 
 
+class ColabLeaseCancelledError(RuntimeError):
+    """Raised when a prompt is cancelled while waiting for a Colab slot."""
+
+
+def _is_preparing(session_name: str) -> bool:
+    """Return whether this process is allocating or setting up one runtime."""
+    with _PREPARING_GUARD:
+        return session_name in _PREPARING_SESSIONS
+
+
 __all__ = [
     "COLAB_LEASE_REGISTRY_FILENAME",
+    "ColabLeaseCancelledError",
     "ColabLeaseManager",
     "ColabLeaseRecord",
     "ColabLeaseRegistry",

@@ -288,6 +288,8 @@ def test_remote_environment_assets_are_prepared_in_parallel(
     class FakeSyncEngine:
         """Block custom-node setup until both environment workers are active."""
 
+        remote_activity = None
+
         def __init__(self) -> None:
             """Record the environment-local preparation order."""
             self.calls: list[str] = []
@@ -409,6 +411,8 @@ def test_remote_environment_asset_worker_failures_bubble_up(
 
     class FailingSyncEngine:
         """Fail before prompt assets are considered prepared."""
+
+        remote_activity = None
 
         def preflight_r2_access(self, *, status_callback: Any) -> None:
             """Represent an environment without configured R2 backing."""

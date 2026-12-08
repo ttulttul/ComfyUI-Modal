@@ -6,6 +6,7 @@ import asyncio
 import copy
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 import logging
 from pathlib import Path
@@ -232,7 +233,7 @@ def _prepare_environment_assets(
     )
     if environment_callback is not None:
         environment_callback("Preparing remote assets", None, None)
-    with engine_lock:
+    with engine_lock, _remote_activity(sync_engine):
         sync_engine.preflight_r2_access(status_callback=environment_callback)
         custom_nodes_bundle = (
             sync_engine.sync_custom_nodes_directory(
@@ -271,6 +272,13 @@ def _prepare_environment_assets(
         assets_by_component_id=assets_by_component_id,
         synchronized_files=synchronized_files,
     )
+
+
+def _remote_activity(sync_engine: ModalAssetSyncEngine) -> AbstractContextManager[None]:
+    """Hold a managed remote machine busy so its idle reaper cannot stop it mid-upload."""
+    if sync_engine.remote_activity is None:
+        return nullcontext()
+    return sync_engine.remote_activity()
 
 
 def _sync_environment_folders(
@@ -499,6 +507,7 @@ def _plan_remote_component_execution(
     environment_status_callback: EnvironmentSetupStatusCallback | None,
     plan_callback: ExecutionPlanStatusCallback | None,
     occupied_environment_ids: frozenset[str],
+    cancellation_check: Callable[[], bool] | None = None,
 ) -> set[str]:
     """Plan providers, record locations, and mark session boundaries."""
     execution_plan = _plan_component_execution(
@@ -510,6 +519,7 @@ def _plan_remote_component_execution(
         environment_status_callback=environment_status_callback,
         plan_callback=plan_callback,
         occupied_environment_ids=occupied_environment_ids,
+        cancellation_check=cancellation_check,
     )
     state.execution_plan = execution_plan
     state.assignments = execution_plan.assignments
@@ -1198,6 +1208,7 @@ def rewrite_prompt_for_modal(
         environment_status_callback=environment_status_callback,
         plan_callback=plan_callback,
         occupied_environment_ids=occupied_environment_ids,
+        cancellation_check=cancellation_check,
     )
     _resolve_execution_resources(state)
     _assign_component_worker_indices(state, session_component_ids)

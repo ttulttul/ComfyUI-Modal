@@ -108,6 +108,7 @@ def prepare_selected_colab_capacity(
     colab_service: ColabService | None,
     status_callback: SetupStatusCallback | None = None,
     environment_status_callback: EnvironmentSetupStatusCallback | None = None,
+    cancellation_check: Callable[[], bool] | None = None,
 ) -> dict[str, ColabLeaseRecord]:
     """Acquire only the Colab slots chosen by the provider-neutral plan."""
     selected_slots = _selected_colab_slots(assignments)
@@ -136,7 +137,13 @@ def prepare_selected_colab_capacity(
             status_callback=status_callback,
             environment_status_callback=environment_status_callback,
         )
-        lease = _acquire_slot(colab_service, configuration, slot_index, reporter)
+        lease = _acquire_slot(
+            colab_service,
+            configuration,
+            slot_index,
+            reporter,
+            cancellation_check,
+        )
         leases_by_environment[lease.environment_id] = lease
         _bind_assignments_to_lease(assignments, component_ids, lease, configuration)
         reporter.environment_id = lease.environment_id
@@ -195,6 +202,7 @@ def _acquire_slot(
     configuration: ColabRemoteConfiguration,
     slot_index: int,
     reporter: _SlotStatusReporter,
+    cancellation_check: Callable[[], bool] | None,
 ) -> ColabLeaseRecord:
     """Acquire one runtime and translate provider failures for the queue handler."""
     try:
@@ -202,6 +210,7 @@ def _acquire_slot(
             configuration.profile,
             slot=slot_index,
             status_callback=reporter,
+            cancellation_check=cancellation_check,
         )
     except SyncCancelledError:
         raise

@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import io
 import json
+import subprocess
 import tarfile
+import threading
+import time
+from contextlib import contextmanager
 from dataclasses import replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Iterator
 
 import pytest
 
@@ -253,15 +257,29 @@ class _FakeCli:
     def __init__(self, *, fail_create: bool = False) -> None:
         """Start with no live sessions."""
         self.fail_create = fail_create
+        self.block_create: threading.Event | None = None
+        self.cancelled_error: type[Exception] = RuntimeError
         self.created: list[tuple[str, str, bool]] = []
         self.stopped: list[str] = []
         self.keepalives: list[str] = []
         self.live: set[str] = set()
 
-    def create_session(self, name: str, *, gpu_type: str, high_mem: bool) -> None:
-        """Record or refuse one allocation."""
+    def create_session(
+        self,
+        name: str,
+        *,
+        gpu_type: str,
+        high_mem: bool,
+        cancellation_check: Any = None,
+    ) -> None:
+        """Record, refuse, or (when told to) block one allocation until cancelled."""
         if self.fail_create:
             raise RuntimeError("allocation refused")
+        if self.block_create is not None:
+            self.block_create.set()
+            while not cancellation_check():
+                time.sleep(0.01)
+            raise self.cancelled_error("Colab CLI command was cancelled.")
         self.created.append((name, gpu_type, high_mem))
         self.live.add(name)
 
@@ -559,7 +577,14 @@ def test_prepare_selected_capacity_binds_components_to_runtimes(
     class Service:
         """Return the pre-allocated lease for the requested slot."""
 
-        def acquire_sync(self, requested: Any, *, slot: int, status_callback: Any) -> Any:
+        def acquire_sync(
+            self,
+            requested: Any,
+            *,
+            slot: int,
+            status_callback: Any,
+            cancellation_check: Any = None,
+        ) -> Any:
             """Record one acquisition."""
             acquired.append((requested.profile_id, slot))
             status_callback("Allocating")
@@ -685,3 +710,276 @@ def test_reaper_resumes_at_startup_only_when_runtimes_remain(
     )
     assert colab_service_module.resume_colab_lease_reaper(settings) is True
     assert started[0].owner_id == "owner"
+
+
+class _CancelAfter:
+    """Report cancellation once an event fires, like the queue's cancel button."""
+
+    def __init__(self) -> None:
+        """Start uncancelled."""
+        self.event = threading.Event()
+
+    def __call__(self) -> bool:
+        """Return whether cancellation was requested."""
+        return self.event.is_set()
+
+
+def test_cli_cancellation_terminates_a_running_command(
+    colab_cli_module: Any,
+    tmp_path: Path,
+) -> None:
+    """A long `colab new` is terminated promptly instead of blocking the prompt."""
+    binary = tmp_path / "colab"
+    binary.write_text("#!/bin/sh\nsleep 30\n", encoding="utf-8")
+    binary.chmod(0o755)
+    cli = colab_cli_module.ColabCli(binary=binary)
+    cancel = _CancelAfter()
+    threading.Timer(0.3, cancel.event.set).start()
+    started = time.monotonic()
+
+    with pytest.raises(colab_cli_module.ColabCliCancelledError):
+        cli.create_session("comfy-test-s0-abc123", gpu_type="H100", high_mem=False, cancellation_check=cancel)
+
+    assert time.monotonic() - started < 5.0
+
+
+def _blocking_cli(colab_cli_module: Any) -> _FakeCli:
+    """Return a fake CLI whose allocation waits until it is cancelled."""
+    cli = _FakeCli()
+    cli.block_create = threading.Event()
+    cli.cancelled_error = colab_cli_module.ColabCliCancelledError
+    return cli
+
+
+def test_cancelled_allocation_releases_the_runtime_and_forgets_it(
+    colab_cli_module: Any,
+    colab_leases_module: Any,
+    colab_models_module: Any,
+    tmp_path: Path,
+) -> None:
+    """Colab may already have assigned the runtime, so cancellation stops it too."""
+    cli = _blocking_cli(colab_cli_module)
+    manager = _lease_manager(colab_leases_module, tmp_path, cli)
+    cancel = _CancelAfter()
+    cancel.event.set()
+
+    with pytest.raises(colab_cli_module.ColabCliCancelledError):
+        manager.allocate(_profile(colab_models_module), 0, FINGERPRINT, cancellation_check=cancel)
+
+    assert len(cli.stopped) == 1
+    assert manager.registry.load() == ()
+
+
+def test_reaper_leaves_a_runtime_alone_while_it_is_being_allocated(
+    colab_cli_module: Any,
+    colab_leases_module: Any,
+    colab_models_module: Any,
+    tmp_path: Path,
+) -> None:
+    """`colab sessions` omits a runtime until `colab new` returns; that is not a reclaim."""
+    cli = _blocking_cli(colab_cli_module)
+    clock = _Clock()
+    manager = _lease_manager(colab_leases_module, tmp_path, cli, clock)
+    cancel = _CancelAfter()
+    errors: list[BaseException] = []
+
+    def allocate() -> None:
+        """Allocate on a worker thread, as a queued prompt would."""
+        try:
+            manager.allocate(_profile(colab_models_module), 0, FINGERPRINT, cancellation_check=cancel)
+        except colab_cli_module.ColabCliCancelledError as exc:
+            errors.append(exc)
+
+    worker = threading.Thread(target=allocate)
+    worker.start()
+    assert cli.block_create.wait(5.0)
+    clock.now += 10_000.0
+
+    assert manager.reconcile() == ()
+    assert manager.stop_expired() == ()
+    assert len(manager.registry.load()) == 1
+    cancel.event.set()
+    worker.join(5.0)
+    assert errors and manager.registry.load() == ()
+
+
+def test_waiting_for_a_busy_slot_can_be_cancelled(
+    colab_service_module: Any,
+    colab_leases_module: Any,
+    colab_models_module: Any,
+    tmp_path: Path,
+) -> None:
+    """A prompt queued behind another prompt's allocation still cancels at once."""
+    service = _service(colab_service_module, colab_leases_module, tmp_path, _FakeCli())
+    profile = _profile(colab_models_module)
+    cancel = _CancelAfter()
+    cancel.event.set()
+
+    with service.lease_manager.slot_lock(profile.profile_id, 0):
+        with pytest.raises(colab_service_module.SyncCancelledError):
+            service.acquire_sync(profile, slot=0, cancellation_check=cancel)
+
+
+def test_cancelled_bootstrap_releases_a_new_runtime_but_keeps_a_warm_one(
+    colab_service_module: Any,
+    colab_leases_module: Any,
+    colab_models_module: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A half-built runtime is stopped; a healthy reused one stays for the next prompt."""
+    cancelled = {"value": False}
+
+    def ensure_worker(_manager: Any) -> dict[str, Any]:
+        """Prepare normally, or fail the way a cancelled SSH command does."""
+        if cancelled["value"]:
+            raise colab_service_module.VastSshCancelledError("cancelled")
+        return {}
+
+    monkeypatch.setattr(colab_service_module.ColabRuntimeManager, "ensure_worker", ensure_worker)
+    cli = _FakeCli()
+    service = _service(colab_service_module, colab_leases_module, tmp_path, cli)
+    profile = _profile(colab_models_module)
+    warm = service.acquire_sync(profile, slot=0)
+    cancelled["value"] = True
+
+    with pytest.raises(colab_service_module.SyncCancelledError):
+        service.acquire_sync(profile, slot=0)
+    assert cli.stopped == []
+    assert service.registry.get(warm.session_name) is not None
+
+    with pytest.raises(colab_service_module.SyncCancelledError):
+        service.acquire_sync(profile, slot=1)
+    assert cli.stopped == [cli.created[-1][0]]
+
+
+def test_cancellation_kills_the_bootstrap_shell(
+    colab_runtime_module: Any,
+    vast_ssh_module: Any,
+) -> None:
+    """The dependency install stops as soon as the prompt is cancelled."""
+
+    class _SleepingRunner:
+        """Start a shell that would run for a long time."""
+
+        def popen(self, _argv: Any) -> subprocess.Popen[bytes]:
+            """Return a long-running local process in place of SSH."""
+            return subprocess.Popen(
+                ["sh", "-c", "cat >/dev/null; exec sleep 30"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+
+    cancel = _CancelAfter()
+    threading.Timer(0.3, cancel.event.set).start()
+    started = time.monotonic()
+
+    with pytest.raises(vast_ssh_module.VastSshCancelledError):
+        colab_runtime_module._run_streamed_script(
+            _SleepingRunner(),  # type: ignore[arg-type]
+            "echo hi",
+            timeout_seconds=60.0,
+            status_callback=lambda _message: None,
+            cancellation_check=cancel,
+        )
+
+    assert time.monotonic() - started < 5.0
+
+
+def test_asset_upload_holds_the_runtime_busy_against_the_reaper(
+    colab_service_module: Any,
+    colab_leases_module: Any,
+    colab_models_module: Any,
+    settings_module: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A long model upload must not let the idle reaper stop the runtime it fills."""
+    monkeypatch.setattr(
+        colab_service_module,
+        "VastSshVolumeBackend",
+        lambda *_args, **_kwargs: object(),
+    )
+    cli = _FakeCli()
+    clock = _Clock()
+    manager = _lease_manager(colab_leases_module, tmp_path, cli, clock)
+    lease = manager.allocate(_profile(colab_models_module, idle_retention_seconds=120.0), 0, FINGERPRINT)
+    service = SimpleNamespace(
+        settings=settings_module.ModalSyncSettings(
+            app_name="owner",
+            auto_deploy=True,
+            allow_ephemeral_fallback=False,
+            enable_memory_snapshot=True,
+            enable_gpu_memory_snapshot=False,
+            execution_mode="colab",
+            sync_custom_nodes=False,
+            volume_name="volume",
+            route_path="/modal/queue_prompt",
+            marker_property="is_modal_remote",
+            local_storage_root=tmp_path / "storage",
+            remote_storage_root="/storage",
+            custom_nodes_archive_name="custom_nodes_bundle.zip",
+            comfyui_root=None,
+            custom_nodes_dir=None,
+        ),
+        lease_manager=manager,
+        huggingface_asset_registry=None,
+        huggingface_asset_discovery=None,
+        r2_cache=None,
+        _runner=lambda _lease: object(),
+        runtime_configuration=lambda _source: SimpleNamespace(
+            storage_root=PurePosixPath("/storage")
+        ),
+    )
+
+    engine = colab_service_module.ColabService.sync_engine(service, lease)
+
+    assert engine.remote_activity is not None
+    with engine.remote_activity():
+        clock.now += 600.0
+        assert manager.stop_expired() == ()
+    clock.now += 119.0
+    assert manager.stop_expired() == ()
+    clock.now += 2.0
+    assert manager.stop_expired() == (lease.session_name,)
+
+
+def test_environment_asset_preparation_runs_inside_the_remote_activity_hold(
+    prompt_interception_module: Any,
+) -> None:
+    """Every upload for one environment happens while its machine is held busy."""
+    events: list[str] = []
+
+    @contextmanager
+    def remote_activity() -> Iterator[None]:
+        """Record when the machine is held and released."""
+        events.append("hold")
+        yield
+        events.append("release")
+
+    def create_request_asset_cache(inputs: Iterator[Any]) -> object:
+        """Record the asset scan that precedes uploads."""
+        list(inputs)
+        events.append("sync")
+        return object()
+
+    sync_engine = SimpleNamespace(
+        remote_activity=remote_activity,
+        preflight_r2_access=lambda **_kwargs: events.append("preflight"),
+        create_request_asset_cache=create_request_asset_cache,
+    )
+
+    prompt_interception_module._prepare_environment_assets(
+        environment_id="colab:5:3:session",
+        components=(),
+        sync_engine=sync_engine,
+        engine_lock=threading.Lock(),
+        rewritten_prompt={},
+        sync_custom_nodes=False,
+        completion_message="done",
+        status_callback=None,
+        environment_status_callback=None,
+    )
+
+    assert events == ["hold", "preflight", "sync", "release"]

@@ -181,6 +181,7 @@ class ModalAssetSyncEngine:
     r2_cache: R2CacheClient | None = None
     cancellation_check: CancellationCheck | None = None
     r2_writeback_activity: Callable[[], AbstractContextManager[None]] | None = None
+    remote_activity: Callable[[], AbstractContextManager[None]] | None = None
     _hasher: SyncHasher = field(init=False)
     _custom_nodes: CustomNodesSynchronizer = field(init=False)
     _r2_transfer: R2TransferManager = field(init=False)

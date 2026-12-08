@@ -770,6 +770,7 @@ def _plan_component_execution(
     environment_status_callback: EnvironmentSetupStatusCallback | None = None,
     plan_callback: ExecutionPlanStatusCallback | None = None,
     occupied_environment_ids: frozenset[str] = frozenset(),
+    cancellation_check: Callable[[], bool] | None = None,
 ) -> ComponentExecutionPlan:
     """Plan through connected configurations or synthesize the legacy behavior."""
     try:
@@ -800,6 +801,7 @@ def _plan_component_execution(
         plan_callback=plan_callback,
         occupied_environment_ids=occupied_environment_ids,
         resolved_llm_profiles=resolved_llm_profiles,
+        cancellation_check=cancellation_check,
     )
 
 
@@ -815,6 +817,7 @@ def _plan_configured_component_execution(
     plan_callback: ExecutionPlanStatusCallback | None = None,
     occupied_environment_ids: frozenset[str] = frozenset(),
     resolved_llm_profiles: Mapping[str, Any] | None = None,
+    cancellation_check: Callable[[], bool] | None = None,
 ) -> ComponentExecutionPlan:
     """Resolve and prepare a capacity-aware plan from connected configurations."""
     configurations_by_id = {
@@ -930,6 +933,7 @@ def _plan_configured_component_execution(
         colab_service=colab_service,
         status_callback=status_callback,
         environment_status_callback=environment_status_callback,
+        cancellation_check=cancellation_check,
     )
     if plan_callback is not None and (vast_leases or colab_leases):
         plan_callback(
