@@ -8,10 +8,11 @@ import subprocess
 import tarfile
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Iterator
 
 import pytest
 
@@ -884,3 +885,101 @@ def test_cancellation_kills_the_bootstrap_shell(
         )
 
     assert time.monotonic() - started < 5.0
+
+
+def test_asset_upload_holds_the_runtime_busy_against_the_reaper(
+    colab_service_module: Any,
+    colab_leases_module: Any,
+    colab_models_module: Any,
+    settings_module: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A long model upload must not let the idle reaper stop the runtime it fills."""
+    monkeypatch.setattr(
+        colab_service_module,
+        "VastSshVolumeBackend",
+        lambda *_args, **_kwargs: object(),
+    )
+    cli = _FakeCli()
+    clock = _Clock()
+    manager = _lease_manager(colab_leases_module, tmp_path, cli, clock)
+    lease = manager.allocate(_profile(colab_models_module, idle_retention_seconds=120.0), 0, FINGERPRINT)
+    service = SimpleNamespace(
+        settings=settings_module.ModalSyncSettings(
+            app_name="owner",
+            auto_deploy=True,
+            allow_ephemeral_fallback=False,
+            enable_memory_snapshot=True,
+            enable_gpu_memory_snapshot=False,
+            execution_mode="colab",
+            sync_custom_nodes=False,
+            volume_name="volume",
+            route_path="/modal/queue_prompt",
+            marker_property="is_modal_remote",
+            local_storage_root=tmp_path / "storage",
+            remote_storage_root="/storage",
+            custom_nodes_archive_name="custom_nodes_bundle.zip",
+            comfyui_root=None,
+            custom_nodes_dir=None,
+        ),
+        lease_manager=manager,
+        huggingface_asset_registry=None,
+        huggingface_asset_discovery=None,
+        r2_cache=None,
+        _runner=lambda _lease: object(),
+        runtime_configuration=lambda _source: SimpleNamespace(
+            storage_root=PurePosixPath("/storage")
+        ),
+    )
+
+    engine = colab_service_module.ColabService.sync_engine(service, lease)
+
+    assert engine.remote_activity is not None
+    with engine.remote_activity():
+        clock.now += 600.0
+        assert manager.stop_expired() == ()
+    clock.now += 119.0
+    assert manager.stop_expired() == ()
+    clock.now += 2.0
+    assert manager.stop_expired() == (lease.session_name,)
+
+
+def test_environment_asset_preparation_runs_inside_the_remote_activity_hold(
+    prompt_interception_module: Any,
+) -> None:
+    """Every upload for one environment happens while its machine is held busy."""
+    events: list[str] = []
+
+    @contextmanager
+    def remote_activity() -> Iterator[None]:
+        """Record when the machine is held and released."""
+        events.append("hold")
+        yield
+        events.append("release")
+
+    def create_request_asset_cache(inputs: Iterator[Any]) -> object:
+        """Record the asset scan that precedes uploads."""
+        list(inputs)
+        events.append("sync")
+        return object()
+
+    sync_engine = SimpleNamespace(
+        remote_activity=remote_activity,
+        preflight_r2_access=lambda **_kwargs: events.append("preflight"),
+        create_request_asset_cache=create_request_asset_cache,
+    )
+
+    prompt_interception_module._prepare_environment_assets(
+        environment_id="colab:5:3:session",
+        components=(),
+        sync_engine=sync_engine,
+        engine_lock=threading.Lock(),
+        rewritten_prompt={},
+        sync_custom_nodes=False,
+        completion_message="done",
+        status_callback=None,
+        environment_status_callback=None,
+    )
+
+    assert events == ["hold", "preflight", "sync", "release"]

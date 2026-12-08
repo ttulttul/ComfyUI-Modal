@@ -230,6 +230,7 @@ def test_sync_engine_keeps_vast_lease_active_during_r2_writeback(
 
     engine = vast_service_module.VastService.sync_engine(service, lease)
     assert engine.r2_writeback_activity is not None
+    assert engine.remote_activity is engine.r2_writeback_activity
     with engine.r2_writeback_activity():
         events.append(("transfer", 42))
 

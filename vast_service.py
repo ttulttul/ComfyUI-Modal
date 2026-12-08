@@ -794,7 +794,7 @@ class VastService:
 
         @contextmanager
         def writeback_activity() -> Iterator[None]:
-            """Keep the Vast lease alive around one idle cache transfer."""
+            """Keep the Vast lease alive around asset uploads and idle cache transfers."""
             active = self.lease_manager.begin_activity(lease.instance_id)
             try:
                 runtime.update_watchdog(active)
@@ -831,6 +831,7 @@ class VastService:
             huggingface_asset_discovery=self.huggingface_asset_discovery,
             r2_cache=self.r2_cache,
             r2_writeback_activity=writeback_activity,
+            remote_activity=writeback_activity,
         )
 
     def executor(self) -> VastExecutorClient:

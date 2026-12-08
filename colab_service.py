@@ -392,7 +392,7 @@ class ColabService:
 
         @contextmanager
         def writeback_activity() -> Iterator[None]:
-            """Keep the Colab runtime from idling out during one cache transfer."""
+            """Keep the Colab runtime from idling out during asset uploads and cache transfers."""
             self.lease_manager.begin_activity(lease.session_name)
             try:
                 yield
@@ -421,6 +421,7 @@ class ColabService:
             huggingface_asset_discovery=self.huggingface_asset_discovery,
             r2_cache=self.r2_cache,
             r2_writeback_activity=writeback_activity,
+            remote_activity=writeback_activity,
         )
 
     def executor(self, torch_source: ColabTorchSource) -> ColabExecutorClient:
