@@ -6,7 +6,9 @@ import logging
 import os
 import re
 import shutil
+import signal
 import subprocess
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Mapping, Sequence
@@ -18,6 +20,8 @@ COLAB_CLI_CONFIG_ENV = "COMFY_MODAL_COLAB_CLI_CONFIG"
 COLAB_CLI_AUTH_ENV = "COMFY_MODAL_COLAB_CLI_AUTH"
 DEFAULT_COLAB_CLI_TIMEOUT_SECONDS = 120.0
 DEFAULT_COLAB_ALLOCATION_TIMEOUT_SECONDS = 600.0
+_CANCELLATION_POLL_SECONDS = 0.25
+_TERMINATE_GRACE_SECONDS = 5.0
 _SESSION_NAME_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]{2,62}$")
 _SESSION_LINE_PATTERN = re.compile(
     r"^\[(?P<name>[^\]]*)\]\s+(?P<endpoint>\S+)\s*\|\s*Hardware:\s*(?P<hardware>[^|]+)"
@@ -38,6 +42,10 @@ class ColabCliError(RuntimeError):
 
 class ColabCapacityUnavailableError(ColabCliError):
     """Raised when Colab refuses to allocate the requested accelerator."""
+
+
+class ColabCliCancelledError(ColabCliError):
+    """Raised when a prompt cancellation stopped a running Colab CLI command."""
 
 
 @dataclass(frozen=True)
@@ -171,21 +179,34 @@ class ColabCli:
         input_text: str | None = None,
         timeout_seconds: float | None = None,
         check: bool = True,
+        cancellation_check: Callable[[], bool] | None = None,
     ) -> ColabCliResult:
-        """Run one subcommand and raise an actionable error on failure."""
+        """Run one subcommand and raise an actionable error on failure.
+
+        With a cancellation check, the command is polled and terminated as soon
+        as the check reports cancellation, instead of blocking until it ends.
+        """
         argv = self.command(arguments)
         timeout = self.timeout_seconds if timeout_seconds is None else timeout_seconds
         logger.debug("Running Colab CLI command=%s.", arguments[0] if arguments else "")
         try:
-            completed = self.run_subprocess(
-                argv,
-                input=input_text,
-                stdin=None if input_text is not None else subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-                check=False,
-            )
+            if cancellation_check is not None:
+                completed = _run_cancellable(
+                    argv,
+                    input_text=input_text,
+                    timeout_seconds=timeout,
+                    cancellation_check=cancellation_check,
+                )
+            else:
+                completed = self.run_subprocess(
+                    argv,
+                    input=input_text,
+                    stdin=None if input_text is not None else subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                    check=False,
+                )
         except FileNotFoundError as exc:
             raise ColabCliError(f"Colab CLI {self.binary} is not executable.") from exc
         except subprocess.TimeoutExpired as exc:
@@ -201,7 +222,14 @@ class ColabCli:
             raise _command_error(arguments, result)
         return result
 
-    def create_session(self, name: str, *, gpu_type: str, high_mem: bool) -> None:
+    def create_session(
+        self,
+        name: str,
+        *,
+        gpu_type: str,
+        high_mem: bool,
+        cancellation_check: Callable[[], bool] | None = None,
+    ) -> None:
         """Allocate one named GPU runtime with `colab new`."""
         arguments = ["new", "-s", validate_colab_session_name(name), "--gpu", gpu_type]
         if high_mem:
@@ -212,7 +240,11 @@ class ColabCli:
             gpu_type,
             high_mem,
         )
-        self.run(arguments, timeout_seconds=DEFAULT_COLAB_ALLOCATION_TIMEOUT_SECONDS)
+        self.run(
+            arguments,
+            timeout_seconds=DEFAULT_COLAB_ALLOCATION_TIMEOUT_SECONDS,
+            cancellation_check=cancellation_check,
+        )
 
     def stop_session(self, name: str) -> bool:
         """Release one runtime; return False when Colab no longer knows it."""
@@ -249,6 +281,67 @@ class ColabCli:
         return self.command(arguments)
 
 
+def _run_cancellable(
+    argv: list[str],
+    *,
+    input_text: str | None,
+    timeout_seconds: float,
+    cancellation_check: Callable[[], bool],
+) -> subprocess.CompletedProcess[str]:
+    """Run one CLI command, terminating it promptly when cancellation is requested."""
+    if cancellation_check():
+        raise ColabCliCancelledError("Colab CLI command was cancelled before it started.")
+    process = subprocess.Popen(
+        argv,
+        stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    deadline = time.monotonic() + timeout_seconds
+    pending_input = input_text
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            _terminate(process)
+            raise subprocess.TimeoutExpired(argv, timeout_seconds)
+        try:
+            stdout, stderr = process.communicate(
+                input=pending_input,
+                timeout=min(_CANCELLATION_POLL_SECONDS, remaining),
+            )
+        except subprocess.TimeoutExpired:
+            pending_input = None
+            if cancellation_check():
+                _terminate(process)
+                raise ColabCliCancelledError("Colab CLI command was cancelled.") from None
+            continue
+        return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
+
+
+def _terminate(process: subprocess.Popen[str]) -> None:
+    """Stop one CLI process group, escalating to SIGKILL when it ignores SIGTERM.
+
+    The whole group is signalled because a child that outlives the CLI would
+    keep its output pipes open and block the wait.
+    """
+    _signal_group(process, signal.SIGTERM)
+    try:
+        process.communicate(timeout=_TERMINATE_GRACE_SECONDS)
+    except subprocess.TimeoutExpired:
+        _signal_group(process, signal.SIGKILL)
+        process.communicate()
+
+
+def _signal_group(process: subprocess.Popen[str], signal_number: int) -> None:
+    """Signal the CLI's own process group, ignoring one that already exited."""
+    try:
+        os.killpg(process.pid, signal_number)
+    except ProcessLookupError:
+        logger.debug("Colab CLI process group %d already exited.", process.pid)
+
+
 def _command_error(arguments: Sequence[str], result: ColabCliResult) -> ColabCliError:
     """Build one bounded error, classifying capacity refusals separately."""
     detail = (result.stderr.strip() or result.stdout.strip())[-2000:]
@@ -268,6 +361,7 @@ __all__ = [
     "COLAB_CLI_BINARY_ENV",
     "COLAB_CLI_CONFIG_ENV",
     "ColabCapacityUnavailableError",
+    "ColabCliCancelledError",
     "ColabCli",
     "ColabCliError",
     "ColabCliResult",

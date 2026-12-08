@@ -1,5 +1,13 @@
 # Learnings
 
+## 2026-12-08: Colab capacity preparation must observe prompt cancellation
+
+- Symptom: two prompts sat in "running" after Cancel. Each Cancel logged "Cancelled remote preparation", but nothing in Colab capacity preparation read the cancellation event. One prompt was blocked in `colab new --gpu H100`, which Google kept waiting until it returned HTTP 503 (up to the 600-second allocation timeout). The other was blocked on that slot's lock. The prompts only cleared once the allocation failed.
+- Fix: `cancellation_check` now runs from `rewrite_prompt_for_modal` through the planner into `ColabService.acquire_sync`. The slot lock is acquired in short polls. `colab` commands run under `Popen` and are polled, then terminated as a whole process group (a child holding the output pipe would otherwise block the wait). SSH steps use the runner's existing cancellation support, and the streamed bootstrap shell is killed by a watcher thread. Every cancellation surfaces as `SyncCancelledError`, which the queue handler already turns into a clean interruption.
+- A cancelled or timed-out `colab new` may still have been granted on the backend, so an abandoned allocation now always runs `colab stop` (a "not found" is fine). A cancelled reuse of a warm runtime does not stop it.
+- Second bug found in the same log: the idle reaper's `reconcile` forgot a lease while `colab new` was still running, because `colab sessions` does not list a runtime until allocation returns. `stop_expired` could likewise stop a runtime mid-bootstrap when retention is short. Leases being allocated or prepared by this process are now registered in an in-process set that both reaper paths skip. Leases left `STARTING` by a crashed process are not in the set, so they are still reaped.
+- Vast.ai capacity preparation still does not take `cancellation_check`. It hasn't been seen to block for long, but the same pattern applies if it does.
+
 ## 2026-12-08: Signing in to Colab from the node drives the CLI's own copy-paste OAuth flow
 
 - `colab` authenticates with Google's "remote" OAuth flow. It prints an `accounts.google.com` URL to stderr, then blocks on `input()` for the code that Google's landing page displays. It deliberately has no localhost redirect. The Login button runs `colab whoami` as a child process, captures the URL from stderr, and writes the pasted code to the child's stdin. The CLI then stores the token in the OS keyring itself, so the extension never handles Google credentials. Both pipes are drained on threads, because a full stderr pipe would deadlock the child.

@@ -18,7 +18,14 @@ class _FakeCli:
         """Start with no sessions."""
         self.created: list[tuple[str, str, bool]] = []
 
-    def create_session(self, name: str, *, gpu_type: str, high_mem: bool) -> None:
+    def create_session(
+        self,
+        name: str,
+        *,
+        gpu_type: str,
+        high_mem: bool,
+        cancellation_check: Any = None,
+    ) -> None:
         """Record one allocation."""
         self.created.append((name, gpu_type, high_mem))
 
