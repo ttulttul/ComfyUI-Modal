@@ -528,49 +528,10 @@ class SshRuntimeManager:
 
     def _runtime_context_files(self) -> Iterable[tuple[Path, str]]:
         """Yield deterministic repository and ComfyUI files for the image."""
-        resolved_repo_root = self.repo_root.resolve()
-        ignored_directory_names = {
-            ".git",
-            ".mypy_cache",
-            ".pytest_cache",
-            ".ruff_cache",
-            ".venv",
-            "__pycache__",
-            "tests",
-        }
-        repo_candidates = sorted(
-            path
-            for path in resolved_repo_root.rglob("*")
-            if path.is_file()
-            and not ignored_directory_names.intersection(
-                path.relative_to(resolved_repo_root).parts
-            )
-            and (path.suffix == ".py" or path.name in {"llm_profiles.json"})
+        return worker_runtime_source_files(
+            repo_root=self.repo_root,
+            comfyui_root=self.settings.comfyui_root,
         )
-        for source_path in repo_candidates:
-            relative_path = source_path.relative_to(resolved_repo_root).as_posix()
-            yield source_path, f"repo/{relative_path}"
-
-        comfyui_root = self.settings.comfyui_root
-        if comfyui_root is None or not comfyui_root.is_dir():
-            raise SshDockerError(
-                "SSH execution requires a local ComfyUI checkout to build the "
-                "worker image."
-            )
-        resolved_comfyui_root = comfyui_root.resolve()
-        for source_path in sorted(resolved_comfyui_root.rglob("*")):
-            if not source_path.is_file():
-                continue
-            relative_path = source_path.relative_to(resolved_comfyui_root)
-            if ignored_directory_names.intersection(relative_path.parts):
-                continue
-            top_level_name = relative_path.parts[0]
-            if top_level_name not in COMFYUI_RUNTIME_SOURCE_DIRECTORIES and (
-                source_path.suffix != ".py"
-                and relative_path.as_posix() not in COMFYUI_RUNTIME_SOURCE_FILES
-            ):
-                continue
-            yield source_path, f"comfyui/{relative_path.as_posix()}"
 
     def _dockerfile(self, spec: SshRuntimeSpec) -> str:
         """Return the self-contained Dockerfile used for published worker images."""
@@ -807,6 +768,60 @@ class SshRuntimeManager:
         raise SshDockerError(
             f"SSH worker {spec.container_name!r} did not become ready: {last_error}."
         )
+
+
+def worker_runtime_source_files(
+    *,
+    repo_root: Path,
+    comfyui_root: Path | None,
+) -> Iterable[tuple[Path, str]]:
+    """Yield the repository and ComfyUI files every direct or Docker worker runs.
+
+    Archive paths are rooted at ``repo/`` and ``comfyui/`` so callers can unpack
+    them into the worker's repository and ComfyUI directories.
+    """
+    resolved_repo_root = repo_root.resolve()
+    ignored_directory_names = {
+        ".git",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".venv",
+        "__pycache__",
+        "tests",
+    }
+    repo_candidates = sorted(
+        path
+        for path in resolved_repo_root.rglob("*")
+        if path.is_file()
+        and not ignored_directory_names.intersection(
+            path.relative_to(resolved_repo_root).parts
+        )
+        and (path.suffix == ".py" or path.name in {"llm_profiles.json"})
+    )
+    for source_path in repo_candidates:
+        relative_path = source_path.relative_to(resolved_repo_root).as_posix()
+        yield source_path, f"repo/{relative_path}"
+
+    if comfyui_root is None or not comfyui_root.is_dir():
+        raise SshDockerError(
+            "SSH execution requires a local ComfyUI checkout to build the "
+            "worker image."
+        )
+    resolved_comfyui_root = comfyui_root.resolve()
+    for source_path in sorted(resolved_comfyui_root.rglob("*")):
+        if not source_path.is_file():
+            continue
+        relative_path = source_path.relative_to(resolved_comfyui_root)
+        if ignored_directory_names.intersection(relative_path.parts):
+            continue
+        top_level_name = relative_path.parts[0]
+        if top_level_name not in COMFYUI_RUNTIME_SOURCE_DIRECTORIES and (
+            source_path.suffix != ".py"
+            and relative_path.as_posix() not in COMFYUI_RUNTIME_SOURCE_FILES
+        ):
+            continue
+        yield source_path, f"comfyui/{relative_path.as_posix()}"
 
 
 def export_worker_image_context(

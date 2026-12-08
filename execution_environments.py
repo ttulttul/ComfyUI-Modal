@@ -20,6 +20,7 @@ class ExecutionProvider(str, Enum):
     MODAL = "modal"
     SSH_DOCKER = "ssh_docker"
     VAST = "vast"
+    COLAB = "colab"
 
 
 class ExecutionPolicy(str, Enum):

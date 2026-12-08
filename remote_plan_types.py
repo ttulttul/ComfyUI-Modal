@@ -194,6 +194,8 @@ class ComponentExecutionPlan:
     ssh_hosts_by_id: dict[str, SshHostConfig] = field(default_factory=dict)
     vast_service: VastService | None = None
     vast_leases_by_environment: dict[str, Any] = field(default_factory=dict)
+    colab_service: Any | None = None
+    colab_leases_by_environment: dict[str, Any] = field(default_factory=dict)
     resolved_llm_profiles: dict[str, Any] = field(default_factory=dict)
 
 

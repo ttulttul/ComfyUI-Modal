@@ -5,8 +5,10 @@ from __future__ import annotations
 from typing import Any
 
 if __package__:
+    from .colab_models import colab_gpu_spec
     from .execution_environments import EnvironmentCapabilities
 else:  # pragma: no cover - flat import inside the Modal container.
+    from colab_models import colab_gpu_spec
     from execution_environments import EnvironmentCapabilities
 
 _MODAL_GPU_VRAM_GB: dict[str, float] = {
@@ -114,6 +116,19 @@ def _modal_hardware_payload(gpu_type: str) -> dict[str, Any]:
         gpu_memory_bytes_per_device=gpu_memory_bytes,
         gpu_memory_bytes_total=gpu_memory_bytes,
         ram_capacity_label="Provider managed",
+    )
+
+
+def _colab_hardware_payload(gpu_type: str, *, high_mem: bool = False) -> dict[str, Any]:
+    """Summarize one Colab accelerator shape from the extension's catalog."""
+    spec = colab_gpu_spec(gpu_type)
+    gpu_memory_bytes = int(spec.vram_gib * 1024**3)
+    return _hardware_payload(
+        machine_type=f"Colab {spec.display_name}",
+        gpu_count=1,
+        gpu_memory_bytes_per_device=gpu_memory_bytes,
+        gpu_memory_bytes_total=gpu_memory_bytes,
+        ram_bytes=int(spec.ram_gib(high_mem) * 1024**3),
     )
 
 

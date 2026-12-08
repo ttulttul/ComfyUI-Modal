@@ -9,6 +9,14 @@
 !/__init__.py
 !/api_intercept.py
 !/cloudflare_oauth.py
+!/colab_cli.py
+!/colab_executor.py
+!/colab_leases.py
+!/colab_models.py
+!/colab_runtime.py
+!/colab_scheduling.py
+!/colab_service.py
+!/colab_ssh.py
 !/cloud_app_guard.py
 !/cloud_comfy_bootstrap.py
 !/cloud_container_placement.py

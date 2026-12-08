@@ -16,6 +16,7 @@ if __package__:
     from .r2_cache import R2CacheClient
     from .r2_credentials import R2CredentialStore
     from .remote_configurations import (
+        ColabRemoteConfiguration,
         ModalRemoteConfiguration,
         R2StorageBackingConfiguration,
         RemoteConfigurationSet,
@@ -36,6 +37,7 @@ else:  # pragma: no cover - flat import inside the Modal container.
     from r2_cache import R2CacheClient
     from r2_credentials import R2CredentialStore
     from remote_configurations import (
+        ColabRemoteConfiguration,
         ModalRemoteConfiguration,
         R2StorageBackingConfiguration,
         RemoteConfigurationSet,
@@ -171,10 +173,16 @@ def _execution_location_for_assignment(
     assignment: ExecutionAssignment,
     ssh_hosts_by_id: Mapping[str, SshHostConfig],
     vast_leases_by_environment: Mapping[str, Any] | None = None,
+    colab_leases_by_environment: Mapping[str, Any] | None = None,
 ) -> str | None:
     """Return the runtime location label known before remote dispatch."""
     if assignment.provider is ExecutionProvider.MODAL:
         return None
+    if assignment.provider is ExecutionProvider.COLAB:
+        lease = (colab_leases_by_environment or {}).get(assignment.environment_id)
+        if lease is not None:
+            return f"Colab {lease.gpu_type} ({lease.session_name})"
+        return assignment.environment_id
     if assignment.provider is ExecutionProvider.VAST:
         lease = (vast_leases_by_environment or {}).get(assignment.environment_id)
         if lease is not None:
@@ -204,6 +212,31 @@ def _vast_provider_metadata(lease: Any) -> dict[str, Any]:
     return metadata
 
 
+def _colab_provider_metadata(
+    lease: Any,
+    configuration: ColabRemoteConfiguration | None,
+) -> dict[str, Any]:
+    """Return credential-free runtime details stamped into execution payloads."""
+    metadata: dict[str, Any] = {
+        "colab_session_name": lease.session_name,
+        "colab_profile_id": lease.profile_id,
+        "colab_profile_name": lease.profile_name,
+        "colab_gpu_type": lease.gpu_type,
+        "colab_hourly_cost_usd": lease.hourly_cost_usd,
+        "colab_idle_retention_seconds": lease.idle_retention_seconds,
+        "colab_runtime_fingerprint": lease.runtime_fingerprint,
+    }
+    if configuration is not None:
+        metadata.update(
+            {
+                "colab_torch_source": configuration.profile.torch_source.value,
+                "remote_configuration_id": configuration.configuration_id,
+                "remote_configuration_name": configuration.display_name,
+            }
+        )
+    return metadata
+
+
 def _configured_provider_metadata(
     *,
     execution_plan: ComponentExecutionPlan,
@@ -216,9 +249,18 @@ def _configured_provider_metadata(
             vast_leases_by_environment[assignment.environment_id]
         )
     configuration_id = assignment.configuration_id
+    configuration = (
+        execution_plan.configurations_by_id.get(configuration_id)
+        if configuration_id is not None
+        else None
+    )
+    if assignment.provider is ExecutionProvider.COLAB:
+        return _colab_provider_metadata(
+            execution_plan.colab_leases_by_environment[assignment.environment_id],
+            configuration if isinstance(configuration, ColabRemoteConfiguration) else None,
+        )
     if configuration_id is None:
         return None
-    configuration = execution_plan.configurations_by_id.get(configuration_id)
     if isinstance(configuration, ModalRemoteConfiguration):
         return {
             "remote_configuration_id": configuration.configuration_id,

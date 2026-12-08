@@ -10,7 +10,7 @@ import time
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Protocol
+from typing import Any, Callable, ClassVar, Hashable, Protocol
 from uuid import uuid4
 
 if __package__:
@@ -80,16 +80,21 @@ _ACTIVE_VAST_STAGERS: dict[
 ] = {}
 
 
-class VastRemoteInvocationError(RuntimeError):
-    """Raised when a Vast worker rejects one application invocation."""
+class DirectWorkerInvocationError(RuntimeError):
+    """Raised when a direct SSH worker rejects one application invocation."""
 
 
-class VastRemoteTransportError(VastRemoteInvocationError):
+class DirectWorkerTransportError(DirectWorkerInvocationError):
     """Raised when the direct SSH relay ends without an application result."""
 
 
-class VastRemoteResourceError(VastRemoteInvocationError):
+class DirectWorkerResourceError(DirectWorkerInvocationError):
     """Raised when remote resource evidence explains a terminated invocation."""
+
+
+VastRemoteInvocationError = DirectWorkerInvocationError
+VastRemoteTransportError = DirectWorkerTransportError
+VastRemoteResourceError = DirectWorkerResourceError
 
 
 class VastLeaseActivityManager(Protocol):
@@ -108,17 +113,31 @@ class VastLeaseActivityManager(Protocol):
         """Release activity and reset the idle deadline."""
 
 
-@dataclass
-class VastExecutorClient:
-    """Execute serialized ComfyUI components on one direct Vast worker."""
+class DirectWorkerRuntime(Protocol):
+    """Start, verify, and recover one direct worker process."""
 
-    registry: VastLeaseRegistry
-    activity_manager: VastLeaseActivityManager
-    runtime_configuration: VastRuntimeConfiguration
-    user_directory: Path
+    def ensure_worker(self) -> Any:
+        """Wait until the worker socket is ready."""
+
+    def restart_worker(self) -> None:
+        """Restart the worker after a transport failure."""
+
+
+class DirectSshWorkerExecutor:
+    """Execute serialized ComfyUI components on a worker reached by direct SSH.
+
+    Providers supply lease resolution, activity tracking, and labels through the
+    hook methods; streaming, cancellation, and LLM staging are shared.
+    """
+
+    provider_value: ClassVar[str] = "vast"
+    provider_label: ClassVar[str] = "Vast"
+    provider_display_name: ClassVar[str] = "Vast.ai"
+    missing_postmortem_hint: ClassVar[str] = (
+        "Rebuild the configured Vast worker image to enable resource and crash "
+        "diagnostics."
+    )
     settings: ModalSyncSettings | None = None
-    identity_file: Path | None = None
-    runner_factory: Callable[[VastLeaseRecord], VastSshRunner] | None = None
 
     def execute_payload(
         self,
@@ -164,8 +183,9 @@ class VastExecutorClient:
                 wait_for_owner_seconds=5.0,
             )
             logger.info(
-                "Cancelled Vast model staging invocation=%s "
+                "Cancelled %s model staging invocation=%s "
                 "remote_process_found=%s.",
+                self.provider_label,
                 invocation_id,
                 remote_cancelled,
             )
@@ -182,11 +202,16 @@ class VastExecutorClient:
         except subprocess.TimeoutExpired:
             process.kill()
             process.communicate()
-            logger.warning("Vast cancellation timed out invocation=%s.", invocation_id)
+            logger.warning(
+                "%s cancellation timed out invocation=%s.",
+                self.provider_label,
+                invocation_id,
+            )
             return False
         if process.returncode != 0:
             logger.warning(
-                "Vast cancellation failed invocation=%s error=%s.",
+                "%s cancellation failed invocation=%s error=%s.",
+                self.provider_label,
                 invocation_id,
                 stderr.decode("utf-8", errors="replace").strip(),
             )
@@ -203,7 +228,7 @@ class VastExecutorClient:
     ) -> dict[str, Any]:
         """Attach provider and stable invocation identity."""
         prepared = dict(payload)
-        prepared["execution_provider"] = "vast"
+        prepared["execution_provider"] = self.provider_value
         prepared.setdefault(
             "invocation_id",
             stable_remote_invocation_id(prepared, inputs_payload),
@@ -216,31 +241,19 @@ class VastExecutorClient:
         payload: dict[str, Any],
         inputs_payload: bytes,
     ) -> bytes:
-        """Keep registry and in-instance watchdog state around one invocation."""
-        lease, _runner, runtime = self._runtime(payload)
-        active_lease = self.activity_manager.begin_activity(lease.instance_id)
-        runtime.update_watchdog(active_lease)
-        terminal_error: str | None = None
-        try:
-            return self._consume_stream(payload, inputs_payload)
-        except (RuntimeError, OSError, ValueError) as exc:
-            terminal_error = str(exc)
-            raise
-        finally:
-            retention_seconds = _payload_retention_seconds(payload)
-            try:
-                finished = self.activity_manager.finish_activity(
-                    lease.instance_id,
-                    idle_retention_seconds=retention_seconds,
-                    error=terminal_error,
-                )
-                runtime.update_watchdog(finished)
-            except (KeyError, OSError, RuntimeError, ValueError) as state_error:
-                logger.error(
-                    "Unable to publish terminal Vast lease activity instance=%d: %s",
-                    lease.instance_id,
-                    state_error,
-                )
+        """Track provider lease activity around one streamed invocation."""
+        raise NotImplementedError
+
+    def _runtime(
+        self,
+        payload: Mapping[str, Any],
+    ) -> tuple[Any, VastSshRunner, DirectWorkerRuntime]:
+        """Resolve the assigned lease, SSH runner, and worker runtime."""
+        raise NotImplementedError
+
+    def _staging_cache_key(self, lease: Any) -> Hashable:
+        """Return the identity that scopes staged LLM profiles to one machine."""
+        raise NotImplementedError
 
     def _consume_stream(
         self,
@@ -279,17 +292,20 @@ class VastExecutorClient:
                 transport_error = exc
             if attempt >= 2:
                 raise VastRemoteTransportError(
-                    "Vast worker failed again after one automatic restart. "
-                    f"Latest failure: {transport_error}"
+                    f"{self.provider_label} worker failed again after one automatic "
+                    f"restart. Latest failure: {transport_error}"
                 ) from transport_error
             logger.warning(
-                "Recovering Vast worker transport instance=%d error=%s.",
-                lease.instance_id,
+                "Recovering %s worker transport lease=%s error=%s.",
+                self.provider_label,
+                self._staging_cache_key(lease),
                 transport_error,
             )
             runtime.restart_worker()
         if response is None:
-            raise VastRemoteTransportError("Vast worker returned no execution result.")
+            raise VastRemoteTransportError(
+                f"{self.provider_label} worker returned no execution result."
+            )
         return _materialize_remote_execution_result(
             response,
             settings=self.settings or get_settings(),
@@ -297,7 +313,7 @@ class VastExecutorClient:
 
     def _ensure_llm_profiles_staged(
         self,
-        lease: VastLeaseRecord,
+        lease: Any,
         runner: VastSshRunner,
         payload: dict[str, Any],
     ) -> None:
@@ -305,21 +321,22 @@ class VastExecutorClient:
         model_references = llm_model_references_from_payload(payload)
         if not model_references:
             return
+        cache_key = self._staging_cache_key(lease)
         with _STAGED_VAST_PROFILES_LOCK:
             missing_references = [
                 reference
                 for reference in model_references
-                if (lease.instance_id, reference) not in _STAGED_VAST_PROFILE_RESULTS
+                if (cache_key, reference) not in _STAGED_VAST_PROFILE_RESULTS
             ]
             if missing_references:
                 results = self._run_profile_stager(runner, payload, missing_references)
                 self._cache_staged_profiles(
-                    lease.instance_id,
+                    cache_key,
                     missing_references,
                     results,
                 )
             resolved_results = {
-                reference: _STAGED_VAST_PROFILE_RESULTS[(lease.instance_id, reference)]
+                reference: _STAGED_VAST_PROFILE_RESULTS[(cache_key, reference)]
                 for reference in model_references
             }
         rewrite_llm_model_references(
@@ -336,7 +353,7 @@ class VastExecutorClient:
         payload: dict[str, Any],
         model_references: list[str],
     ) -> list[dict[str, Any]]:
-        """Run the shared CPU stager directly in the Vast container."""
+        """Run the shared CPU stager directly on the leased machine."""
         from .remote.modal_app import (
             _emit_local_llm_staging_progress,
             _emit_local_remote_startup_status,
@@ -345,10 +362,13 @@ class VastExecutorClient:
         _emit_local_remote_startup_status(
             payload,
             phase="llm_staging",
-            status_message="Preparing LLM model snapshots on the Vast.ai instance",
+            status_message=(
+                "Preparing LLM model snapshots on the "
+                f"{self.provider_display_name} instance"
+            ),
         )
         invocation_id = str(payload["invocation_id"])
-        owner_id = f"vast:{invocation_id}:{uuid4().hex}"
+        owner_id = f"{self.provider_value}:{invocation_id}:{uuid4().hex}"
         arguments = [
             "python",
             "-m",
@@ -373,7 +393,7 @@ class VastExecutorClient:
                 process,
                 payload,
                 _emit_local_llm_staging_progress,
-                provider_label="Vast",
+                provider_label=self.provider_label,
                 abort_remote=lambda: self._cancel_remote_stager(
                     runner,
                     owner_id,
@@ -387,7 +407,7 @@ class VastExecutorClient:
         _emit_local_remote_startup_status(
             payload,
             phase="llm_staged",
-            status_message="Vast.ai LLM staging complete",
+            status_message=f"{self.provider_display_name} LLM staging complete",
         )
         return results
 
@@ -398,7 +418,7 @@ class VastExecutorClient:
         *,
         wait_for_owner_seconds: float = 0.0,
     ) -> bool:
-        """Terminate one exact owner-tagged stager on a Vast instance."""
+        """Terminate one exact owner-tagged stager on a leased machine."""
         deadline = time.monotonic() + max(0.0, wait_for_owner_seconds)
         while True:
             result = runner.run(
@@ -416,7 +436,7 @@ class VastExecutorClient:
             )
             if result.returncode != 0:
                 logger.warning(
-                    "Vast remote stager cancellation failed owner=%s error=%s.",
+                    "Remote stager cancellation failed owner=%s error=%s.",
                     owner_id,
                     result.stderr_text.strip() or result.stdout_text.strip(),
                 )
@@ -433,7 +453,7 @@ class VastExecutorClient:
 
     def _cache_staged_profiles(
         self,
-        instance_id: int,
+        cache_key: Hashable,
         requested_references: list[str],
         results: list[dict[str, Any]],
     ) -> None:
@@ -449,13 +469,14 @@ class VastExecutorClient:
             profile_id = str(result.get("profile_id") or "").strip()
             if not profile_id:
                 continue
-            _STAGED_VAST_PROFILE_RESULTS[(instance_id, requested_reference)] = result
-            _STAGED_VAST_PROFILE_RESULTS[(instance_id, profile_id)] = result
+            _STAGED_VAST_PROFILE_RESULTS[(cache_key, requested_reference)] = result
+            _STAGED_VAST_PROFILE_RESULTS[(cache_key, profile_id)] = result
             confirmed.add(requested_reference)
         missing = set(requested_references) - confirmed
         if missing:
             raise VastRemoteInvocationError(
-                f"Vast model stager did not confirm models {sorted(missing)}."
+                f"{self.provider_label} model stager did not confirm models "
+                f"{sorted(missing)}."
             )
 
     def _invoke_stream(
@@ -481,7 +502,7 @@ class VastExecutorClient:
         if process.stdin is None or process.stdout is None or process.stderr is None:
             process.kill()
             raise VastRemoteTransportError(
-                "Vast worker relay did not expose binary streams."
+                f"{self.provider_label} worker relay did not expose binary streams."
             )
         stderr_chunks: list[bytes] = []
         stderr_thread = threading.Thread(
@@ -509,9 +530,10 @@ class VastExecutorClient:
                 if kind is RemoteFrameKind.ERROR:
                     terminal_received = True
                     error = decode_json_payload(frame_payload)
-                    raise _vast_invocation_error(error)
+                    raise _vast_invocation_error(error, self.provider_label)
                 raise RemoteProtocolError(
-                    f"Unexpected Vast worker response frame {kind.name}."
+                    f"Unexpected {self.provider_label} worker response frame "
+                    f"{kind.name}."
                 )
         finally:
             if not terminal_received and process.poll() is None:
@@ -524,7 +546,8 @@ class VastExecutorClient:
             stderr_thread.join(timeout=1.0)
             if returncode != 0 and terminal_received:
                 logger.warning(
-                    "Vast worker relay exited after terminal frame status=%d stderr=%s.",
+                    "%s worker relay exited after terminal frame status=%d stderr=%s.",
+                    self.provider_label,
                     returncode,
                     b"".join(stderr_chunks)
                     .decode("utf-8", errors="replace")
@@ -536,11 +559,63 @@ class VastExecutorClient:
             )
             detail = f" SSH diagnostic: {diagnostics}" if diagnostics else ""
             raise VastRemoteTransportError(
-                "Vast worker process exited without returning a result "
-                f"(SSH relay status {returncode}). No structured worker postmortem "
-                "was available. Rebuild the configured Vast worker image to enable "
-                f"resource and crash diagnostics.{detail}"
+                f"{self.provider_label} worker process exited without returning a "
+                f"result (SSH relay status {returncode}). No structured worker "
+                f"postmortem was available. {self.missing_postmortem_hint}{detail}"
             )
+
+    @staticmethod
+    def _relay_arguments() -> tuple[str, ...]:
+        """Return the direct worker binary relay command."""
+        return ("python", "-m", "remote.ssh_worker", "client")
+
+
+@dataclass
+class VastExecutorClient(DirectSshWorkerExecutor):
+    """Execute serialized ComfyUI components on one direct Vast worker."""
+
+    registry: VastLeaseRegistry
+    activity_manager: VastLeaseActivityManager
+    runtime_configuration: VastRuntimeConfiguration
+    user_directory: Path
+    settings: ModalSyncSettings | None = None
+    identity_file: Path | None = None
+    runner_factory: Callable[[VastLeaseRecord], VastSshRunner] | None = None
+
+    def _execute_with_activity(
+        self,
+        payload: dict[str, Any],
+        inputs_payload: bytes,
+    ) -> bytes:
+        """Keep registry and in-instance watchdog state around one invocation."""
+        lease, _runner, runtime = self._runtime(payload)
+        active_lease = self.activity_manager.begin_activity(lease.instance_id)
+        runtime.update_watchdog(active_lease)
+        terminal_error: str | None = None
+        try:
+            return self._consume_stream(payload, inputs_payload)
+        except (RuntimeError, OSError, ValueError) as exc:
+            terminal_error = str(exc)
+            raise
+        finally:
+            retention_seconds = _payload_retention_seconds(payload)
+            try:
+                finished = self.activity_manager.finish_activity(
+                    lease.instance_id,
+                    idle_retention_seconds=retention_seconds,
+                    error=terminal_error,
+                )
+                runtime.update_watchdog(finished)
+            except (KeyError, OSError, RuntimeError, ValueError) as state_error:
+                logger.error(
+                    "Unable to publish terminal Vast lease activity instance=%d: %s",
+                    lease.instance_id,
+                    state_error,
+                )
+
+    def _staging_cache_key(self, lease: VastLeaseRecord) -> Hashable:
+        """Scope staged LLM profiles to the concrete Vast instance."""
+        return lease.instance_id
 
     def _runtime(
         self,
@@ -590,13 +665,11 @@ class VastExecutorClient:
         )
         return lease, runner, runtime
 
-    @staticmethod
-    def _relay_arguments() -> tuple[str, ...]:
-        """Return the direct worker binary relay command."""
-        return ("python", "-m", "remote.ssh_worker", "client")
 
-
-def _vast_invocation_error(error: Mapping[str, Any]) -> VastRemoteInvocationError:
+def _vast_invocation_error(
+    error: Mapping[str, Any],
+    provider_label: str = "Vast",
+) -> VastRemoteInvocationError:
     """Map a structured worker error to retryable or terminal controller state."""
     error_type = str(error.get("error_type") or "Error")
     message = str(error.get("message") or "remote execution failed")
@@ -604,7 +677,7 @@ def _vast_invocation_error(error: Mapping[str, Any]) -> VastRemoteInvocationErro
         return VastRemoteResourceError(message)
     if error_type == "WorkerProcessLostError":
         return VastRemoteTransportError(message)
-    return VastRemoteInvocationError(f"Vast worker {error_type}: {message}")
+    return VastRemoteInvocationError(f"{provider_label} worker {error_type}: {message}")
 
 
 def _useful_ssh_stderr(stderr: str) -> str:
@@ -683,6 +756,11 @@ class _BytesReader:
 
 
 __all__ = [
+    "DirectSshWorkerExecutor",
+    "DirectWorkerInvocationError",
+    "DirectWorkerResourceError",
+    "DirectWorkerRuntime",
+    "DirectWorkerTransportError",
     "VastExecutorClient",
     "VastLeaseActivityManager",
     "VastRemoteInvocationError",

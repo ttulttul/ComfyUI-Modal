@@ -220,6 +220,54 @@ def vast_simulator_module(extension_package: object) -> object:
 
 
 @pytest.fixture(scope="session")
+def colab_models_module(extension_package: object) -> object:
+    """Return the Google Colab GPU catalog and profiles module."""
+    return importlib.import_module(f"{PACKAGE_NAME}.colab_models")
+
+
+@pytest.fixture(scope="session")
+def colab_cli_module(extension_package: object) -> object:
+    """Return the Colab CLI subprocess wrapper module."""
+    return importlib.import_module(f"{PACKAGE_NAME}.colab_cli")
+
+
+@pytest.fixture(scope="session")
+def colab_ssh_module(extension_package: object) -> object:
+    """Return the Colab SSH transport module."""
+    return importlib.import_module(f"{PACKAGE_NAME}.colab_ssh")
+
+
+@pytest.fixture(scope="session")
+def colab_runtime_module(extension_package: object) -> object:
+    """Return the Colab worker bootstrap and supervision module."""
+    return importlib.import_module(f"{PACKAGE_NAME}.colab_runtime")
+
+
+@pytest.fixture(scope="session")
+def colab_leases_module(extension_package: object) -> object:
+    """Return the Colab runtime lease registry and manager module."""
+    return importlib.import_module(f"{PACKAGE_NAME}.colab_leases")
+
+
+@pytest.fixture(scope="session")
+def colab_service_module(extension_package: object) -> object:
+    """Return the Colab application service module."""
+    return importlib.import_module(f"{PACKAGE_NAME}.colab_service")
+
+
+@pytest.fixture(scope="session")
+def colab_executor_module(extension_package: object) -> object:
+    """Return the Colab direct worker executor module."""
+    return importlib.import_module(f"{PACKAGE_NAME}.colab_executor")
+
+
+@pytest.fixture(scope="session")
+def colab_scheduling_module(extension_package: object) -> object:
+    """Return the Colab queue-time planning helpers module."""
+    return importlib.import_module(f"{PACKAGE_NAME}.colab_scheduling")
+
+
+@pytest.fixture(scope="session")
 def vast_config_node_module(extension_package: object) -> object:
     """Return the disconnected Vast configuration node module."""
     return importlib.import_module(f"{PACKAGE_NAME}.vast_config_node")

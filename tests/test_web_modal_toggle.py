@@ -96,9 +96,11 @@ def test_configurator_renders_out_of_band_plan_and_status() -> None:
     assert "function remoteConfiguratorStorageEntries(configurations)" in source
     assert "function renderRemoteConfiguratorStorage(panel, configurations)" in source
     assert "function updateRemoteConfiguratorEnvironmentStatus(promptId, detail)" in source
-    assert 'statusMessage: "Waiting for Vast.ai setup"' in source
+    assert "statusMessage: `Waiting for ${provisionalProvider.label} setup`" in source
+    assert 'vast: { label: "Vast.ai", suffixPattern: /^\\d+$/ }' in source
+    assert 'colab: { label: "Google Colab", suffixPattern: /^[a-z0-9-]+$/ }' in source
     assert 'statusMessage: "Waiting for remote preparation"' in source
-    assert "environmentId === `vast:${configurationId}`" in source
+    assert "environmentId === `${assignment?.provider}:${configurationId}`" in source
     assert "?? entry.initialState" in source
     assert "promptState?.remoteEnvironmentStatuses.set(environmentId" in source
     assert "function renderRemoteConfiguratorPlan(panel, assignments, configurations)" in source

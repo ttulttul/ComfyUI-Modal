@@ -11,6 +11,7 @@ if __package__:
     from .execution_environments import ExecutionAssignment, ExecutionProvider
     from .modal_hardware import (
         _capabilities_hardware_payload,
+        _colab_hardware_payload,
         _modal_hardware_payload,
         _vast_hardware_payload,
     )
@@ -27,6 +28,7 @@ else:  # pragma: no cover - flat import inside the Modal container.
     from execution_environments import ExecutionAssignment, ExecutionProvider
     from modal_hardware import (
         _capabilities_hardware_payload,
+        _colab_hardware_payload,
         _modal_hardware_payload,
         _vast_hardware_payload,
     )
@@ -150,6 +152,7 @@ def _planned_execution_assignments_payload(
     ssh_hosts_by_id: Mapping[str, SshHostConfig] | None = None,
     vast_quotes: Mapping[tuple[str, str], VastProfileQuote] | None = None,
     vast_leases_by_environment: Mapping[str, Any] | None = None,
+    colab_leases_by_environment: Mapping[str, Any] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Serialize scheduler choices before provider capacity is acquired."""
     component_nodes = {
@@ -173,10 +176,38 @@ def _planned_execution_assignments_payload(
                 ssh_hosts_by_id=ssh_hosts_by_id or {},
                 vast_quotes=vast_quotes or {},
                 vast_leases_by_environment=vast_leases_by_environment or {},
+                colab_leases_by_environment=colab_leases_by_environment or {},
             ),
         }
         for component_id, assignment in sorted(assignments.items())
     }
+
+
+def _colab_assignment_hardware(
+    assignment: ExecutionAssignment,
+    configuration: Any,
+    colab_leases_by_environment: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    """Return the Colab accelerator shape from a lease or its configuration."""
+    lease = colab_leases_by_environment.get(assignment.environment_id)
+    if lease is not None:
+        return _colab_hardware_payload(lease.gpu_type, high_mem=lease.high_mem)
+    profile = _configuration_field(configuration, "profile") or _configuration_field(
+        configuration,
+        "colab",
+    )
+    if profile is None:
+        return None
+    try:
+        return _colab_hardware_payload(
+            str(_configuration_field(profile, "gpu_type")),
+            high_mem=bool(
+                _configuration_field(profile, "effective_high_mem")
+                or _configuration_field(profile, "high_mem")
+            ),
+        )
+    except ValueError:
+        return None
 
 
 def _configuration_field(configuration: Any, field_name: str) -> Any:
@@ -207,6 +238,7 @@ def _assignment_hardware_payload(
     ssh_hosts_by_id: Mapping[str, SshHostConfig],
     vast_quotes: Mapping[tuple[str, str], VastProfileQuote],
     vast_leases_by_environment: Mapping[str, Any],
+    colab_leases_by_environment: Mapping[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Return the best hardware identity known for one planned assignment."""
     configuration_id = str(assignment.configuration_id or "")
@@ -223,6 +255,12 @@ def _assignment_hardware_payload(
         )
         return _capabilities_hardware_payload(
             host.capabilities if host is not None else None
+        )
+    if assignment.provider is ExecutionProvider.COLAB:
+        return _colab_assignment_hardware(
+            assignment,
+            configuration,
+            colab_leases_by_environment or {},
         )
     lease = vast_leases_by_environment.get(assignment.environment_id)
     if lease is not None:

@@ -3,18 +3,19 @@
 ## Breaking Change: Remote Execution Configurator Required
 
 > [!IMPORTANT]
-> Starting with version 0.4.0, every workflow that uses remote execution must include a **Remote Execution Configurator** connected to at least one **Modal Configuration**, **Vast.ai Configuration**, or **SSH Configuration** node. Existing workflows that relied only on the legacy workflow-wide provider and GPU settings must add and connect these nodes before they can run remotely. Optional storage backends, including **R2 Storage Configuration**, connect to the same Configurator.
+> Starting with version 0.4.0, every workflow that uses remote execution must include a **Remote Execution Configurator** connected to at least one **Modal Configuration**, **Vast.ai Configuration**, **Google Colab Configuration**, or **SSH Configuration** node. Existing workflows that relied only on the legacy workflow-wide provider and GPU settings must add and connect these nodes before they can run remotely. Optional storage backends, including **R2 Storage Configuration**, connect to the same Configurator.
 
 > [!WARNING]
 > This project is still alpha. Expect missing features, rough edges, and breaking changes.
 
 ComfyUI Modal-Sync is a ComfyUI custom node extension that runs selected parts of a workflow on remote GPUs. Mark the expensive nodes for remote execution — or let the planner place them automatically — and queue the workflow as usual. The extension partitions the graph, syncs the required models and custom nodes, executes the remote portions on the back-end of your choice, and streams progress, previews, and outputs back into your local ComfyUI session.
 
-Three execution back-ends are supported today:
+Four execution back-ends are supported today:
 
 - **Modal** — serverless GPU containers with automatic deployment and scale-to-zero
 - **Self-hosted SSH hosts** — your own machines, reached over plain SSH and running fingerprinted Docker workers
 - **Vast.ai** — marketplace GPU instances rented automatically, priced and selected per workflow
+- **Google Colab** — Colab GPU runtimes (T4, L4, A100, G4, H100) allocated through the Colab CLI and billed in compute units
 
 The back-end layer is pluggable. Each provider implements only host discovery, provisioning, and transport; graph partitioning, cost-aware scheduling, asset sync, serialization, progress streaming, cancellation, and output handling are shared across all providers. This makes it practical to add more back-ends in the future. (The project began as a Modal integration — hence the name — and Modal is now one provider among several.)
 
@@ -34,6 +35,7 @@ The back-end layer is pluggable. Each provider implements only host discovery, p
   - [Self-Hosted SSH Hosts](#self-hosted-ssh-hosts)
     - [Example: A Linux Workstation Over SSH](#example-a-linux-workstation-over-ssh)
   - [Vast.ai](#vastai)
+  - [Google Colab](#google-colab)
   - [Cost- And Capability-Aware Scheduling](#cost--and-capability-aware-scheduling)
 - [Using It In ComfyUI](#using-it-in-comfyui)
   - [Marking Nodes For Remote Execution](#marking-nodes-for-remote-execution)
@@ -125,8 +127,8 @@ export COMFY_MODAL_EXECUTION_MODE=local
 New workflows declare every available remote capacity pool explicitly:
 
 1. Add a **Remote Execution Configurator** node.
-2. Add any number of **Modal Configuration**, **Vast.ai Configuration**, and **SSH Configuration** nodes.
-3. Optionally add an **R2 Storage Configuration** node to provide shared object storage to Vast.ai and SSH targets.
+2. Add any number of **Modal Configuration**, **Vast.ai Configuration**, **Google Colab Configuration**, and **SSH Configuration** nodes.
+3. Optionally add an **R2 Storage Configuration** node to provide shared object storage to Vast.ai, Google Colab, and SSH targets.
 4. Optionally add one **Synchronize Folder** node per extra folder that remote workers need (see [Synchronizing Extra Folders](#synchronizing-extra-folders)).
 5. Connect every capacity, storage, and folder node's `REMOTE_CONFIGURATION` output to the configurator's growing input group.
 
@@ -290,6 +292,26 @@ Open **Settings → Remote Execution: Vast.ai leases** to verify the credential,
 
 For offline development and CI, a local API simulator stands in for the live service — see [Development](#development).
 
+### Google Colab
+
+Google Colab capacity is declared with one or more **Google Colab Configuration** nodes connected to the configurator. Each node names a pool, picks one Colab accelerator (`T4`, `L4`, `A100`, `G4`, or `H100`), and sets how many runtimes may run at once and how long an idle runtime is kept. The controller drives the official [Colab CLI](https://github.com/googlecolab/google-colab-cli): `colab new` allocates a runtime, `colab ssh --proxy-mode` carries every command and the worker relay, and `colab stop` releases it.
+
+Install and sign in to the CLI once on the machine that runs ComfyUI, and make sure you have an `ed25519` or `ecdsa` SSH key (Colab rejects RSA keys):
+
+```bash
+uv tool install google-colab-cli
+colab new -s signin-check && colab stop -s signin-check   # completes the OAuth sign-in
+ls ~/.ssh/id_ed25519.pub || ssh-keygen -t ed25519
+```
+
+Colab runtimes cannot run Docker, so they do not use the SSH/Vast worker image. The first time a workflow lands on a fresh runtime, the controller installs ComfyUI's pinned support packages with `uv`, uploads the same extension and ComfyUI sources the worker image contains, and starts the worker under a small supervisor; the setup progress streams to the Configurator panel. By default the worker reuses Colab's preinstalled CUDA build of PyTorch, which matches the runtime's NVIDIA driver and keeps setup to a minute or two. The advanced `torch_source = pinned` option instead installs the exact PyTorch build that Modal and Vast.ai workers use into a Python 3.13 virtual environment. Installed dependencies and sources are fingerprinted on the runtime, so a reused runtime only re-uploads sources when the extension changed.
+
+Cost-aware placement prices a Colab runtime as compute units per hour × USD per compute unit. Google does not publish per-GPU rates; the defaults are recent user measurements (about 1.2 units/hour for T4, 1.9 for L4, 5.4 for A100, 10 for G4, and 18 for H100) at $9.99 per 100 units. Override them with the advanced `compute_units_per_hour` field (use the rate `colab usage` reports) and `usd_per_compute_unit`. Set the unit price to `0` when your subscription's units are already paid for, which makes Colab the cheapest compatible choice. Until a pool has a warm runtime, the planner adds a four-minute cold-start penalty.
+
+Runtimes are reused across prompts. A background reaper stops a runtime once it has been idle past the configured retention (30 minutes by default), and forgets runtimes Colab reclaimed on its own. Colab reclaims runtimes that show no kernel activity, and SSH traffic does not count, so while a runtime is retained the reaper also runs a no-op `colab exec` every 15 minutes. Runtime names start with `comfy-`, appear in `colab sessions`, and can always be stopped by hand with `colab stop -s <name>`. The registry of managed runtimes lives in `<ComfyUI user directory>/comfyui-modal/colab-leases.json`; it contains no credentials.
+
+Colab limits how many SSH sessions may be open to one runtime. Every command to a runtime therefore shares one multiplexed OpenSSH connection (`ControlMaster`) through a single `colab ssh --proxy-mode` bridge.
+
 ### Cost- And Capability-Aware Scheduling
 
 Before comparing costs, the planner resolves the model files referenced by each remote component and derives conservative memory floors: the largest resident model plus LoRA/adapter/ControlNet weights, a weight-overhead margin, and a fixed reserve for activations and runtime state. Candidates are checked against live free VRAM and RAM where a probe reports them, so an undersized host is rejected before any model upload. When an earlier ComfyUI prompt already owns a configured SSH host, a later queued prompt is admitted against that host's real total capacity rather than its transient free memory; prompt-level execution serialization ensures the earlier workflow releases the capacity first. If a persistent managed SSH worker is idle but still holds model memory from an earlier process, the planner safely recycles that owned worker and re-probes the host before admission. Unrelated GPU use receives no such exemption. Enabled SSH hosts are re-probed immediately before every placement decision, and an unreachable host is simply excluded, letting another provider serve as the fallback under automatic policy.
@@ -396,7 +418,7 @@ The workflow below uses both. It sends 4 seeds and 3 prompts into a two-stage `K
 
 **One marker per component, unless they share a channel.** A remote component accepts a single marker on its own. Two markers that feed the same component and are not on a channel are rejected at queue time, because the planner cannot tell how their items should be paired. A channel answers that question.
 
-**Other back-ends.** Markers work on SSH and Vast.ai targets as well as Modal. See [Self-Hosted SSH Hosts](#self-hosted-ssh-hosts).
+**Other back-ends.** Markers work on SSH, Vast.ai, and Google Colab targets as well as Modal. See [Self-Hosted SSH Hosts](#self-hosted-ssh-hosts).
 
 #### Zipping several inputs with a Modal Input Channel
 
@@ -672,6 +694,15 @@ Boolean values accept `1`, `true`, `yes`, `on`, `0`, `false`, `no`, and `off`.
 | `COMFY_MODAL_VAST_API_BASE_URL` | Vast.ai production API | Override for the local API simulator; non-loopback values must be HTTPS. |
 | `COMFY_MODAL_VAST_SSH_IDENTITY_FILE` | SSH default identity | Absolute private-key path when the Vast account does not use the default SSH identity. |
 
+### Google Colab CLI And SSH
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `COMFY_MODAL_COLAB_CLI` | `colab` on `PATH`, then `~/.local/bin/colab` | Absolute path of the Colab CLI executable. It is also used as the SSH `ProxyCommand`, which runs without your interactive `PATH`. |
+| `COMFY_MODAL_COLAB_CLI_CONFIG` | CLI default (`~/.config/colab-cli/sessions.json`) | Alternative Colab CLI session file, passed as `--config`. |
+| `COMFY_MODAL_COLAB_CLI_AUTH` | CLI default (`oauth2`) | Colab CLI authentication mode, `oauth2` or `adc`. |
+| `COMFY_MODAL_COLAB_SSH_IDENTITY_FILE` | `~/.ssh/id_ed25519` or `id_ecdsa` | SSH key whose public half is sent to Colab and whose private half authenticates. |
+
 New workflow SSH host settings (destinations, cost, worker limits, VRAM reserve, tags) live in **SSH Configuration** nodes. The **Settings → Remote Execution: SSH environments** panel remains the legacy installation-wide registry and preflight interface.
 
 ### Modal State Stores
@@ -838,4 +869,5 @@ The repository is structured as a ComfyUI Registry node pack with metadata in [`
 - Remote execution is component-based: a local gap in the middle of a remote chain still requires transport-safe values at each boundary.
 - Non-JSON, non-bytes, non-tensor payloads are not supported across the local/remote boundary.
 - The Vast.ai back-end currently supports public worker images only; private-registry credentials are deliberately not stored in workflows.
+- Google Colab runtimes are installed from scratch the first time they are used, so the first prompt on a new runtime waits for dependency installation and a full model sync; Colab disks are not persistent between runtimes, so an R2 backing cache helps most here. TPU runtimes are not supported, and the Colab compute-unit rates used for planning are estimates.
 - Workflow files captured after a remote run may include internal proxy nodes such as `ModalUniversalExecutor`; they are useful as regression fixtures but are not clean source workflows.

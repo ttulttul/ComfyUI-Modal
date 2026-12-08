@@ -1,5 +1,15 @@
 # Learnings
 
+## 2026-12-08: Google Colab runtimes need an installed worker, a multiplexed bridge, and kernel keepalives
+
+- Colab runtimes are already containers without Docker, so the SSH/Vast worker image cannot run there. The Colab provider installs dependencies with `uv` and uploads the same source tree the image contains (`worker_runtime_source_files` in `ssh_runtime.py`). It fingerprints both on the VM (`/opt/comfy-remote/.dependency-fingerprint` and `.source-fingerprint`), so a reused runtime only re-uploads sources when they change.
+- The pinned CUDA 13 PyTorch build that Modal and Vast workers use needs a newer NVIDIA driver than Colab may provide. The default `torch_source = colab` reuses Colab's preinstalled CUDA PyTorch and installs packages into the system interpreter (`--break-system-packages`), so uv keeps the existing torch. A separate virtualenv would not see that torch and would download a different one.
+- Colab SSH sessions start with a minimal environment. Every remote command is wrapped to source `/opt/comfy-remote/colab-env.sh` (written with the sources), which puts a stable `/opt/comfy-remote/bin/python` link first on `PATH`. The shared storage backend's bare `python` commands therefore resolve to the worker interpreter without changes.
+- `colab ssh --proxy-mode` opens one WebSocket per SSH connection, and Colab caps concurrent SSH sessions per runtime (HTTP 429). OpenSSH `ControlMaster` multiplexing makes probes, uploads, staging, and the binary relay share one bridge. Control sockets live under `/tmp/comfy-colab-ssh-<uid>`, because macOS per-user temporary paths exceed the Unix socket length limit.
+- Colab keeps a runtime alive based on kernel activity, not SSH traffic. Retained idle runtimes get a no-op `colab exec` every 15 minutes, and reconciliation against `colab sessions` forgets runtimes Colab reclaimed anyway. Idle retention is enforced by a controller-side reaper thread, because nothing inside the VM holds a credential that could stop it. The reaper resumes at route registration when runtimes from an earlier ComfyUI process remain.
+- The concrete environment id is `colab:<configuration_id>:<session>`. That keeps it prefixed by the provisional planner lane `colab:<configuration_id>`, so the Configurator panel can promote the lane exactly as it does for Vast instance ids.
+- The Vast executor's streaming, cancellation, and LLM-staging logic moved into a provider-neutral `DirectSshWorkerExecutor` base in `vast_executor.py`. The Vast error names remain aliases of the generic classes, so existing callers and tests are unaffected.
+
 ## 2026-12-01: Symlinked custom-node packages must stay contained to each package root
 
 - Walking `custom_nodes/` with `os.walk` (default `followlinks=False`) skipped top-level symlinked packages, hashing a symlink-only staging directory as `SHA256(empty)` while per-package archive walks still packaged their files. Later scans therefore reused a stale manifest after linked sources were edited, added, or retargeted.
