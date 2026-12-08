@@ -1,5 +1,10 @@
 # Learnings
 
+## 2026-12-08: A restart mid-workflow left a Colab runtime busy forever
+
+- Lease activity (`active_invocations`) is persisted in `colab-leases.json`. Restarting ComfyUI while a Colab prompt ran left its L4 lease at `active_invocations: 1`, 25 minutes past its idle deadline. The reaper never stops a busy runtime and keeps sending keepalives to retained ones, so it would have billed indefinitely.
+- Fix: `resume_colab_lease_reaper` (startup only) now calls `ColabLeaseManager.clear_stale_activity()`, which zeroes this owner's counts and restarts the idle clock from the last recorded activity. Another ComfyUI instance's leases (different `owner_id`) are left alone.
+
 ## 2026-12-08: Google Cloud Storage cache through the Colab sign-in
 
 - The Colab CLI 0.8.1 requests `cloud-platform` alongside `colaboratory` and `drive.file` (`colab_cli/auth.py` `PUBLIC_SCOPES`), so its keyring token can call Cloud Storage, Resource Manager and STS directly. Verified with a real account: listing projects, reading bucket metadata and billing status all worked with that token.

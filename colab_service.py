@@ -542,9 +542,9 @@ def resume_colab_lease_reaper(settings: ModalSyncSettings) -> bool:
             exc,
         )
         return False
-    start_colab_lease_reaper(
-        ColabLeaseManager(cli=cli, registry=registry, owner_id=settings.app_name)
-    )
+    manager = ColabLeaseManager(cli=cli, registry=registry, owner_id=settings.app_name)
+    manager.clear_stale_activity()
+    start_colab_lease_reaper(manager)
     return True
 
 

@@ -983,3 +983,39 @@ def test_environment_asset_preparation_runs_inside_the_remote_activity_hold(
     )
 
     assert events == ["hold", "preflight", "sync", "release"]
+
+
+def test_startup_clears_busy_counts_left_by_a_killed_process(
+    colab_service_module: Any,
+    colab_leases_module: Any,
+    colab_models_module: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A restart mid-workflow must not leave a runtime marked busy and billing forever."""
+    cli = _FakeCli()
+    clock = _Clock()
+    manager = _lease_manager(colab_leases_module, tmp_path, cli, clock)
+    mine = manager.allocate(_profile(colab_models_module, idle_retention_seconds=1200.0), 0, FINGERPRINT)
+    theirs = manager.allocate(_profile(colab_models_module), 1, FINGERPRINT)
+    manager.registry.update(theirs.session_name, lambda lease: replace(lease, owner_id="other"))
+    manager.begin_activity(mine.session_name)
+    manager.begin_activity(theirs.session_name)
+    clock.now += 3000.0
+    assert manager.stop_expired() == ()
+
+    started: list[Any] = []
+    monkeypatch.setattr(colab_service_module, "discover_comfyui_user_directory", lambda _s: tmp_path)
+    monkeypatch.setattr(colab_service_module, "find_colab_binary", lambda _d: Path("/opt/bin/colab"))
+    monkeypatch.setattr(
+        colab_service_module.ColabCli,
+        "from_environment",
+        classmethod(lambda _cls, binary: cli),
+    )
+    monkeypatch.setattr(colab_service_module, "start_colab_lease_reaper", started.append)
+
+    assert colab_service_module.resume_colab_lease_reaper(SimpleNamespace(app_name="owner"))
+
+    assert manager.registry.get(mine.session_name).active_invocations == 0
+    assert manager.registry.get(theirs.session_name).active_invocations == 1
+    assert manager.stop_expired() == (mine.session_name,)
