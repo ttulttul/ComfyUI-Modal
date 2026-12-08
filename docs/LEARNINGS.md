@@ -1,5 +1,13 @@
 # Learnings
 
+## 2026-12-08: Signing in to Colab from the node drives the CLI's own copy-paste OAuth flow
+
+- `colab` authenticates with Google's "remote" OAuth flow. It prints an `accounts.google.com` URL to stderr, then blocks on `input()` for the code that Google's landing page displays. It deliberately has no localhost redirect. The Login button runs `colab whoami` as a child process, captures the URL from stderr, and writes the pasted code to the child's stdin. The CLI then stores the token in the OS keyring itself, so the extension never handles Google credentials. Both pipes are drained on threads, because a full stderr pipe would deadlock the child.
+- `colab whoami` doubles as the status probe. With stdin at `/dev/null`, an unauthenticated CLI fails at `input()` instead of hanging, and an authenticated one prints `Email:`. It is a hidden subcommand, so a future CLI release could rename it; the status then shows "not signed in" rather than failing.
+- The CLI requires Python 3.12 or newer. The node installs it into a private venv under the ComfyUI user directory with `uv` (which can fetch 3.12 itself) or with ComfyUI's interpreter, and never into ComfyUI's environment, whose pinned dependencies could conflict.
+- A rejected code surfaces as `InvalidGrantError: (invalid_grant)`, and the CLI process exits. The node translates that into a single-use or expired code message and asks for a fresh Login.
+- Verified against the real CLI 0.8.1 in an isolated ComfyUI (`--base-directory`): the button installed the CLI, captured a genuine Google sign-in URL, and reported Google's rejection of a bogus code. A complete sign-in needs a human with a Google account.
+
 ## 2026-12-08: Google Colab runtimes need an installed worker, a multiplexed bridge, and kernel keepalives
 
 - Colab runtimes are already containers without Docker, so the SSH/Vast worker image cannot run there. The Colab provider installs dependencies with `uv` and uploads the same source tree the image contains (`worker_runtime_source_files` in `ssh_runtime.py`). It fingerprints both on the VM (`/opt/comfy-remote/.dependency-fingerprint` and `.source-fingerprint`), so a reused runtime only re-uploads sources when they change.

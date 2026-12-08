@@ -10,6 +10,8 @@
 !/api_intercept.py
 !/cloudflare_oauth.py
 !/colab_cli.py
+!/colab_cli_install.py
+!/colab_login.py
 !/colab_executor.py
 !/colab_leases.py
 !/colab_models.py
@@ -87,6 +89,7 @@
 !/routes_r2.py
 !/routes_remote_environments.py
 !/routes_vast.py
+!/routes_colab.py
 !/routes_modal_containers.py
 !/routes_queue.py
 !/remote_hosts.py

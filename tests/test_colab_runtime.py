@@ -666,9 +666,14 @@ def test_reaper_resumes_at_startup_only_when_runtimes_remain(
         lambda _settings: tmp_path,
     )
     monkeypatch.setattr(
+        colab_service_module,
+        "find_colab_binary",
+        lambda _user_directory: Path("/opt/bin/colab"),
+    )
+    monkeypatch.setattr(
         colab_service_module.ColabCli,
         "from_environment",
-        classmethod(lambda _cls: _FakeCli()),
+        classmethod(lambda _cls, binary: _FakeCli()),
     )
     monkeypatch.setattr(colab_service_module, "start_colab_lease_reaper", started.append)
 

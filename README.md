@@ -296,13 +296,9 @@ For offline development and CI, a local API simulator stands in for the live ser
 
 Google Colab capacity is declared with one or more **Google Colab Configuration** nodes connected to the configurator. Each node names a pool, picks one Colab accelerator (`T4`, `L4`, `A100`, `G4`, or `H100`), and sets how many runtimes may run at once and how long an idle runtime is kept. The controller drives the official [Colab CLI](https://github.com/googlecolab/google-colab-cli): `colab new` allocates a runtime, `colab ssh --proxy-mode` carries every command and the worker relay, and `colab stop` releases it.
 
-Install and sign in to the CLI once on the machine that runs ComfyUI, and make sure you have an `ed25519` or `ecdsa` SSH key (Colab rejects RSA keys):
+Click **Login to Google Colab** on the node. If the CLI is not installed, the node first installs `google-colab-cli` into a private virtual environment under `<ComfyUI user directory>/comfyui-modal/colab-cli/`. It uses `uv` when available, or ComfyUI's own Python when that is 3.12 or newer. Your global tools and ComfyUI's environment are left alone. The node then opens Google's sign-in page in a popup. After you approve access, Google shows an authorization code; paste it into the dialog on the node. The code goes straight to the waiting `colab` process, which stores the token in your OS keyring exactly as `colab` does on its own. This extension never sees or stores the token. The button then shows the signed-in account. A queued workflow also installs the CLI on demand, but only the Login button can sign in.
 
-```bash
-uv tool install google-colab-cli
-colab new -s signin-check && colab stop -s signin-check   # completes the OAuth sign-in
-ls ~/.ssh/id_ed25519.pub || ssh-keygen -t ed25519
-```
+Colab only accepts `ed25519` and `ecdsa` SSH keys. If you have neither in `~/.ssh`, Login also creates a dedicated ed25519 key in the same private directory and uses it for Colab.
 
 Colab runtimes cannot run Docker, so they do not use the SSH/Vast worker image. The first time a workflow lands on a fresh runtime, the controller installs ComfyUI's pinned support packages with `uv`, uploads the same extension and ComfyUI sources the worker image contains, and starts the worker under a small supervisor; the setup progress streams to the Configurator panel. By default the worker reuses Colab's preinstalled CUDA build of PyTorch, which matches the runtime's NVIDIA driver and keeps setup to a minute or two. The advanced `torch_source = pinned` option instead installs the exact PyTorch build that Modal and Vast.ai workers use into a Python 3.13 virtual environment. Installed dependencies and sources are fingerprinted on the runtime, so a reused runtime only re-uploads sources when the extension changed.
 
@@ -698,10 +694,11 @@ Boolean values accept `1`, `true`, `yes`, `on`, `0`, `false`, `no`, and `off`.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `COMFY_MODAL_COLAB_CLI` | `colab` on `PATH`, then `~/.local/bin/colab` | Absolute path of the Colab CLI executable. It is also used as the SSH `ProxyCommand`, which runs without your interactive `PATH`. |
+| `COMFY_MODAL_COLAB_CLI` | `colab` on `PATH`, then `~/.local/bin/colab`, then the node's private install | Absolute path of the Colab CLI executable. It is also used as the SSH `ProxyCommand`, which runs without your interactive `PATH`. |
+| `COMFY_MODAL_COLAB_CLI_REQUIREMENT` | `google-colab-cli>=0.8.1` | Package requirement used when the node installs the CLI itself. |
 | `COMFY_MODAL_COLAB_CLI_CONFIG` | CLI default (`~/.config/colab-cli/sessions.json`) | Alternative Colab CLI session file, passed as `--config`. |
 | `COMFY_MODAL_COLAB_CLI_AUTH` | CLI default (`oauth2`) | Colab CLI authentication mode, `oauth2` or `adc`. |
-| `COMFY_MODAL_COLAB_SSH_IDENTITY_FILE` | `~/.ssh/id_ed25519` or `id_ecdsa` | SSH key whose public half is sent to Colab and whose private half authenticates. |
+| `COMFY_MODAL_COLAB_SSH_IDENTITY_FILE` | `~/.ssh/id_ed25519` or `id_ecdsa`, else a dedicated generated key | SSH key whose public half is sent to Colab and whose private half authenticates. |
 
 New workflow SSH host settings (destinations, cost, worker limits, VRAM reserve, tags) live in **SSH Configuration** nodes. The **Settings → Remote Execution: SSH environments** panel remains the legacy installation-wide registry and preflight interface.
 

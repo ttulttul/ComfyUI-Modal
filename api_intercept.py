@@ -695,6 +695,7 @@ if __package__:
     from .routes_r2 import register_r2_routes
     from .routes_remote_environments import register_remote_environment_routes
     from .routes_vast import register_vast_routes
+    from .routes_colab import register_colab_routes
     from .colab_service import resume_colab_lease_reaper
 else:  # pragma: no cover - flat import inside the Modal container.
     from prompt_interception import (
@@ -712,6 +713,7 @@ else:  # pragma: no cover - flat import inside the Modal container.
     from routes_r2 import register_r2_routes
     from routes_remote_environments import register_remote_environment_routes
     from routes_vast import register_vast_routes
+    from routes_colab import register_colab_routes
     from colab_service import resume_colab_lease_reaper
 
 logger = logging.getLogger(__name__)
@@ -955,6 +957,7 @@ def setup_modal_queue_route(
     register_r2_routes(prompt_server, context)
     register_remote_environment_routes(prompt_server, context)
     register_vast_routes(prompt_server, context)
+    register_colab_routes(prompt_server, context)
     register_modal_container_routes(prompt_server, context)
     register_queue_routes(prompt_server, context)
     resume_colab_lease_reaper(resolved_settings)

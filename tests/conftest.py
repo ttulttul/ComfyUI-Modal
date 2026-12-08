@@ -232,6 +232,24 @@ def colab_cli_module(extension_package: object) -> object:
 
 
 @pytest.fixture(scope="session")
+def colab_cli_install_module(extension_package: object) -> object:
+    """Return the Colab CLI installer module."""
+    return importlib.import_module(f"{PACKAGE_NAME}.colab_cli_install")
+
+
+@pytest.fixture(scope="session")
+def colab_login_module(extension_package: object) -> object:
+    """Return the Colab CLI sign-in driver module."""
+    return importlib.import_module(f"{PACKAGE_NAME}.colab_login")
+
+
+@pytest.fixture(scope="session")
+def routes_colab_module(extension_package: object) -> object:
+    """Return the Colab account routes module."""
+    return importlib.import_module(f"{PACKAGE_NAME}.routes_colab")
+
+
+@pytest.fixture(scope="session")
 def colab_ssh_module(extension_package: object) -> object:
     """Return the Colab SSH transport module."""
     return importlib.import_module(f"{PACKAGE_NAME}.colab_ssh")

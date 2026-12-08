@@ -13,6 +13,11 @@ from typing import Callable, Iterator, Mapping
 
 if __package__:
     from .colab_cli import ColabCli, ColabCliError
+    from .colab_cli_install import (
+        ensure_colab_cli,
+        ensure_colab_ssh_identity,
+        find_colab_binary,
+    )
     from .colab_executor import ColabExecutorClient
     from .colab_leases import (
         ColabLeaseManager,
@@ -45,6 +50,11 @@ if __package__:
     from .vast_ssh import VastSshError, VastSshRunner, VastSshVolumeBackend
 else:  # pragma: no cover - direct debugging imports.
     from colab_cli import ColabCli, ColabCliError
+    from colab_cli_install import (
+        ensure_colab_cli,
+        ensure_colab_ssh_identity,
+        find_colab_binary,
+    )
     from colab_executor import ColabExecutorClient
     from colab_leases import ColabLeaseManager, ColabLeaseRecord, ColabLeaseRegistry
     from colab_models import ColabResourceProfile, ColabTorchSource
@@ -138,17 +148,14 @@ class ColabService:
             custom_nodes_dir=settings.custom_nodes_dir,
             settings=settings,
         ).fingerprint
-        raw_identity = str(source.get(COLAB_SSH_IDENTITY_FILE_ENV) or "").strip()
         service = cls(
             settings=settings,
             repo_root=repo_root,
             user_directory=user_directory,
-            cli=ColabCli.from_environment(source),
+            cli=ensure_colab_cli(user_directory, environment=source),
             registry=ColabLeaseRegistry.for_user_directory(user_directory),
             runtime_fingerprint=fingerprint,
-            identity_file=(
-                Path(raw_identity).expanduser().resolve() if raw_identity else None
-            ),
+            identity_file=resolve_colab_identity_file(user_directory, source),
             r2_cache=R2CacheClient.from_environment(source),
         )
         start_colab_lease_reaper(service.lease_manager)
@@ -382,6 +389,17 @@ class ColabService:
         )
 
 
+def resolve_colab_identity_file(
+    user_directory: Path,
+    environment: Mapping[str, str],
+) -> Path | None:
+    """Return the configured SSH key, or a dedicated one when none Colab accepts exists."""
+    raw_identity = str(environment.get(COLAB_SSH_IDENTITY_FILE_ENV) or "").strip()
+    if raw_identity:
+        return Path(raw_identity).expanduser().resolve()
+    return ensure_colab_ssh_identity(user_directory)
+
+
 @lru_cache(maxsize=2)
 def _cached_source_bundle(
     repo_root: Path,
@@ -456,7 +474,10 @@ def resume_colab_lease_reaper(settings: ModalSyncSettings) -> bool:
     try:
         if not registry.load():
             return False
-        cli = ColabCli.from_environment()
+        binary = find_colab_binary(user_directory)
+        if binary is None:
+            raise ColabCliError("the Google Colab CLI is no longer installed")
+        cli = ColabCli.from_environment(binary=binary)
     except (ColabCliError, ValueError) as exc:
         logger.warning(
             "Colab runtimes from an earlier session remain but cannot be managed: %s",

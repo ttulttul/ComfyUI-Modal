@@ -67,7 +67,11 @@ def validate_colab_session_name(name: str) -> str:
     return name
 
 
-def resolve_colab_binary(environment: Mapping[str, str] | None = None) -> Path:
+def resolve_colab_binary(
+    environment: Mapping[str, str] | None = None,
+    *,
+    extra_candidates: Sequence[Path] = (),
+) -> Path:
     """Locate the `colab` executable as an absolute path.
 
     OpenSSH runs a ProxyCommand in a non-login shell, so a bare `colab` that is
@@ -80,13 +84,15 @@ def resolve_colab_binary(environment: Mapping[str, str] | None = None) -> Path:
     if discovered:
         candidates.append(Path(discovered))
     candidates.append(Path.home() / ".local" / "bin" / "colab")
+    candidates.extend(extra_candidates)
     for candidate in candidates:
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return candidate.resolve()
     raise ColabCliError(
-        "The Google Colab CLI is not installed. Install it with "
-        "`uv tool install google-colab-cli`, run `colab new` once to sign in, "
-        f"or set {COLAB_CLI_BINARY_ENV} to the absolute path of `colab`."
+        "The Google Colab CLI is not installed. Click Login on the Google Colab "
+        "Configuration node to install it, install it yourself with "
+        "`uv tool install google-colab-cli`, or set "
+        f"{COLAB_CLI_BINARY_ENV} to the absolute path of `colab`."
     )
 
 
@@ -132,13 +138,15 @@ class ColabCli:
     def from_environment(
         cls,
         environment: Mapping[str, str] | None = None,
+        *,
+        binary: Path | None = None,
     ) -> "ColabCli":
         """Resolve the binary and optional global options from the environment."""
         source = os.environ if environment is None else environment
         raw_config = str(source.get(COLAB_CLI_CONFIG_ENV) or "").strip()
         raw_auth = str(source.get(COLAB_CLI_AUTH_ENV) or "").strip().casefold()
         return cls(
-            binary=resolve_colab_binary(source),
+            binary=binary or resolve_colab_binary(source),
             config_path=Path(raw_config).expanduser().resolve() if raw_config else None,
             auth_mode=raw_auth or None,
         )
