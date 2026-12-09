@@ -406,6 +406,41 @@ def _canonicalize_bridge_key_value(value: Any) -> Any:
     }
 
 
+_BRIDGE_KEY_PLACEMENT_FIELDS = frozenset(
+    {
+        "execution_provider",
+        "execution_environment_id",
+        "execution_worker_index",
+        "execution_location",
+        "execution_history_signature",
+        "remote_configuration_id",
+        "remote_configuration_name",
+        "ssh_host_config",
+        "custom_nodes_bundle",
+        "mapped_lane_placements",
+        "capture_remote_outputs",
+        "suppress_status_stream",
+        "invocation_id",
+    }
+)
+_BRIDGE_KEY_PLACEMENT_PREFIXES = ("colab_", "vast_")
+
+
+def _bridge_key_producer_payload(producer_payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Drop which-machine fields so the same work yields the same key anywhere.
+
+    A list component spread over several Colab or Vast runtimes runs its
+    bridge-producing part on each of them; their items must find the bridge
+    under the key the first runtime reported.
+    """
+    return {
+        key: value
+        for key, value in producer_payload.items()
+        if key not in _BRIDGE_KEY_PLACEMENT_FIELDS
+        and not str(key).startswith(_BRIDGE_KEY_PLACEMENT_PREFIXES)
+    }
+
+
 def stable_session_bridge_key(
     *,
     producer_payload: Mapping[str, Any],
@@ -415,7 +450,9 @@ def stable_session_bridge_key(
 ) -> str:
     """Return a stable digest for one replayable remote bridge output."""
     canonical_payload = {
-        "producer_payload": _canonicalize_bridge_key_value(dict(producer_payload)),
+        "producer_payload": _canonicalize_bridge_key_value(
+            _bridge_key_producer_payload(producer_payload)
+        ),
         "producer_inputs": _canonicalize_bridge_key_value(dict(producer_inputs)),
         "node_id": str(node_id),
         "output_index": int(output_index),

@@ -503,3 +503,43 @@ def test_stable_bridge_key_distinguishes_slot_item_inputs(session_state_module: 
     }
 
     assert len(keys) == 2
+
+
+def test_bridge_key_ignores_which_runtime_produced_the_bridge(
+    session_state_module: Any,
+) -> None:
+    """The same work on two Colab runtimes must yield one bridge key.
+
+    Items on every lane look the bridge up under the key the first runtime
+    reported, so runtime identity and per-call invocation ids must not change it.
+    """
+    work = {"payload_kind": "subgraph", "component_id": "911:908", "subgraph_prompt": {}}
+    first = {
+        **work,
+        "execution_provider": "colab",
+        "execution_environment_id": "colab:default:s1",
+        "colab_session_name": "comfy-colab-default-s1-abc",
+        "invocation_id": "RIV_first",
+        "mapped_lane_placements": [{"a": 1}, {"b": 2}],
+    }
+    replica = {
+        **work,
+        "execution_provider": "colab",
+        "execution_environment_id": "colab:default:s3",
+        "colab_session_name": "comfy-colab-default-s3-abc",
+        "invocation_id": "RIV_replica",
+        "suppress_status_stream": True,
+        "capture_remote_outputs": False,
+    }
+
+    def key(payload: dict[str, Any]) -> str:
+        """Return the bridge key for output 0 of node 7."""
+        return session_state_module.stable_session_bridge_key(
+            producer_payload=payload,
+            producer_inputs={"seed": 1},
+            node_id="7",
+            output_index=0,
+        )
+
+    assert key(first) == key(replica)
+    assert key(first) != key({**first, "subgraph_prompt": {"7": {"class_type": "X"}}})
