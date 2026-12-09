@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 import logging
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 if __package__:
     from .execution_environments import (
@@ -166,6 +166,7 @@ def _stamp_execution_assignment(
     execution_history_signature: str | None = None,
     execution_location: str | None = None,
     provider_metadata: Mapping[str, Any] | None = None,
+    mapped_lane_placements: Sequence[Mapping[str, Any]] | None = None,
 ) -> None:
     """Attach provider placement to a payload and every nested proxy phase."""
     payload["execution_provider"] = assignment.provider.value
@@ -177,6 +178,10 @@ def _stamp_execution_assignment(
         payload["execution_history_signature"] = execution_history_signature
     if provider_metadata:
         payload.update(provider_metadata)
+    if mapped_lane_placements:
+        payload["mapped_lane_placements"] = [
+            dict(placement) for placement in mapped_lane_placements
+        ]
     split_payloads = payload.get("split_proxy_payloads")
     nested_payloads: list[dict[str, Any]] = []
     if isinstance(split_payloads, dict):
@@ -199,6 +204,7 @@ def _stamp_execution_assignment(
             execution_history_signature,
             execution_location,
             provider_metadata,
+            mapped_lane_placements,
         )
 
 
@@ -323,6 +329,50 @@ def _configured_provider_metadata(
             "ssh_host_config": portable_host.to_dict(),
         }
     return None
+
+
+def _mapped_lane_placements_for_component(
+    *,
+    execution_plan: ComponentExecutionPlan,
+    assignment: ExecutionAssignment,
+    lane_environment_ids: Sequence[str],
+    ssh_hosts_by_id: Mapping[str, SshHostConfig],
+    vast_leases_by_environment: Mapping[str, Any],
+    colab_leases_by_environment: Mapping[str, Any],
+    custom_nodes_bundles_by_environment: Mapping[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Build credential-free per-lane placement dicts for one mapped component."""
+    if len(lane_environment_ids) <= 1:
+        return []
+    placements: list[dict[str, Any]] = []
+    for environment_id in lane_environment_ids:
+        lane_assignment = replace(assignment, environment_id=environment_id)
+        location = _execution_location_for_assignment(
+            lane_assignment,
+            ssh_hosts_by_id,
+            vast_leases_by_environment,
+            colab_leases_by_environment,
+        )
+        metadata = _configured_provider_metadata(
+            execution_plan=execution_plan,
+            assignment=lane_assignment,
+            vast_leases_by_environment=vast_leases_by_environment,
+        )
+        placement: dict[str, Any] = {
+            "execution_provider": assignment.provider.value,
+            "execution_environment_id": environment_id,
+            "execution_worker_index": 0,
+        }
+        if location:
+            placement["execution_location"] = location
+        if metadata:
+            placement.update(metadata)
+        if custom_nodes_bundles_by_environment is not None:
+            bundle = custom_nodes_bundles_by_environment.get(environment_id)
+            if bundle is not None:
+                placement["custom_nodes_bundle"] = bundle.remote_path
+        placements.append(placement)
+    return placements
 
 
 def _ensure_remote_sync_backend(

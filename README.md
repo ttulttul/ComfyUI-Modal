@@ -294,7 +294,7 @@ For offline development and CI, a local API simulator stands in for the live ser
 
 ### Google Colab
 
-Google Colab capacity is declared with one or more **Google Colab Configuration** nodes connected to the configurator. Each node names a pool, picks one Colab accelerator (`T4`, `L4`, `A100`, `G4`, or `H100`), and sets how many runtimes may run at once and how long an idle runtime is kept. The controller drives the official [Colab CLI](https://github.com/googlecolab/google-colab-cli): `colab new` allocates a runtime, `colab ssh --proxy-mode` carries every command and the worker relay, and `colab stop` releases it.
+Google Colab capacity is declared with one or more **Google Colab Configuration** nodes connected to the configurator. Each node names a pool, picks one Colab accelerator (`T4`, `L4`, `A100`, `G4`, or `H100`), and sets how many runtimes may run at once (`instance_count`) and how long an idle runtime is kept. When a list-mapped component (`Modal Map Input` or batched boundary inputs) is assigned to a Colab pool with `instance_count > 1`, queue-time planning acquires up to `instance_count` separate runtimes, prepares assets on them concurrently, and spreads mapped items across them in parallel. The controller drives the official [Colab CLI](https://github.com/googlecolab/google-colab-cli): `colab new` allocates a runtime, `colab ssh --proxy-mode` carries every command and the worker relay, and `colab stop` releases it.
 
 Click **Login to Google Colab** on the node. If the CLI is not installed, the node first installs `google-colab-cli` into a private virtual environment under `<ComfyUI user directory>/comfyui-modal/colab-cli/`. It uses `uv` when available, or ComfyUI's own Python when that is 3.12 or newer. Your global tools and ComfyUI's environment are left alone. The node then opens Google's sign-in page in a popup. After you approve access, Google shows an authorization code; paste it into the dialog on the node. The code goes straight to the waiting `colab` process, which stores the token in your OS keyring exactly as `colab` does on its own. This extension never stores the token; only the optional Google Cloud Storage cache (below) borrows short-lived access tokens from the CLI, in memory. A queued workflow also installs the CLI on demand, but only the Login button can sign in.
 
@@ -418,7 +418,13 @@ The workflow below uses both. It sends 4 seeds and 3 prompts into a two-stage `K
 5. Workers take the next item as soon as they are free. A container that is slow to start delays only the items it runs, never the others.
 6. The outputs are put back together in item order, whatever order the items finished in. Image and latent results are concatenated into one batch when their shapes match. Otherwise they come back as an ordered list, and downstream nodes run once per item.
 
-**How many items run at once.** The `instance_count` of the assigned [configuration](#instance-count) caps the containers, and `COMFY_MODAL_MAX_INFLIGHT_CALLS` (default `4`) caps the calls dispatched at once. The remaining items wait their turn.
+**How many items run at once.** The `instance_count` of the assigned [configuration](#instance-count) controls how many machines work on the mapped list in parallel:
+
+- **Modal**: `instance_count` caps the number of Modal containers, and `COMFY_MODAL_MAX_INFLIGHT_CALLS` (default `4`) caps the calls dispatched at once.
+- **Google Colab and Vast.ai**: queue-time planning acquires up to `min(instance_count, item_count)` distinct runtimes (or `instance_count` when the item count is not known until execution), prepares assets on all of them concurrently, seeds any static phase on each runtime, and dispatches items across them in parallel.
+- **SSH**: each **SSH Configuration** targets a single host, so mapped items run sequentially on that host.
+
+The remaining items wait their turn.
 
 **One marker per component, unless they share a channel.** A remote component accepts a single marker on its own. Two markers that feed the same component and are not on a channel are rejected at queue time, because the planner cannot tell how their items should be paired. A channel answers that question.
 

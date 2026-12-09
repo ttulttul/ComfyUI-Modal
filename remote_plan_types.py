@@ -196,6 +196,9 @@ class ComponentExecutionPlan:
     vast_leases_by_environment: dict[str, Any] = field(default_factory=dict)
     colab_service: Any | None = None
     colab_leases_by_environment: dict[str, Any] = field(default_factory=dict)
+    mapped_lane_environment_ids_by_component: dict[str, tuple[str, ...]] = field(
+        default_factory=dict
+    )
     resolved_llm_profiles: dict[str, Any] = field(default_factory=dict)
 
 

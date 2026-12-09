@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import logging
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Mapping
 
 if __package__:
     from .colab_leases import ColabLeaseRecord
@@ -109,31 +110,87 @@ def prepare_selected_colab_capacity(
     status_callback: SetupStatusCallback | None = None,
     environment_status_callback: EnvironmentSetupStatusCallback | None = None,
     cancellation_check: Callable[[], bool] | None = None,
+    mapped_component_ids: set[str] | frozenset[str] = frozenset(),
+    mapped_item_counts: Mapping[str, int] | None = None,
+    mapped_lane_environment_ids: dict[str, tuple[str, ...]] | None = None,
 ) -> dict[str, ColabLeaseRecord]:
     """Acquire only the Colab slots chosen by the provider-neutral plan."""
-    selected_slots = _selected_colab_slots(assignments)
+    configurations_by_id = {
+        configuration.configuration_id: configuration
+        for configuration in configuration_set.configurations
+        if isinstance(configuration, ColabRemoteConfiguration)
+    }
+    selected_slots, component_slots = _selected_colab_slots(
+        assignments,
+        configurations_by_id=configurations_by_id,
+        mapped_component_ids=mapped_component_ids,
+        mapped_item_counts=mapped_item_counts,
+    )
     if not selected_slots:
         return {}
     if colab_service is None:
         raise ModalPromptValidationError(
             "Google Colab capacity was selected without an initialized Colab service."
         )
-    configurations_by_id = {
-        configuration.configuration_id: configuration
-        for configuration in configuration_set.configurations
-        if isinstance(configuration, ColabRemoteConfiguration)
-    }
-    leases_by_environment: dict[str, ColabLeaseRecord] = {}
     ordered_slots = sorted(selected_slots.items())
-    for slot_number, ((configuration_id, slot_index), component_ids) in enumerate(
-        ordered_slots,
-        start=1,
-    ):
+    leases_by_slot = _acquire_colab_slots(
+        ordered_slots=ordered_slots,
+        assignments=assignments,
+        configurations_by_id=configurations_by_id,
+        colab_service=colab_service,
+        status_callback=status_callback,
+        environment_status_callback=environment_status_callback,
+        cancellation_check=cancellation_check,
+    )
+    leases_by_environment: dict[str, ColabLeaseRecord] = {}
+    for (configuration_id, slot_index), component_ids in ordered_slots:
+        lease = leases_by_slot[(configuration_id, slot_index)]
+        leases_by_environment[lease.environment_id] = lease
+        primary_component_ids = [
+            component_id
+            for component_id in component_ids
+            if assignments[component_id].capacity_slot_index == slot_index
+        ]
+        _bind_assignments_to_lease(
+            assignments,
+            primary_component_ids,
+            lease,
+            configurations_by_id[configuration_id],
+        )
+    if mapped_lane_environment_ids is not None:
+        for component_id, slots in component_slots.items():
+            if len(slots) > 1:
+                mapped_lane_environment_ids[component_id] = tuple(
+                    leases_by_slot[slot_key].environment_id for slot_key in slots
+                )
+    return leases_by_environment
+
+
+def _acquire_colab_slots(
+    *,
+    ordered_slots: list[tuple[tuple[str, int], list[str]]],
+    assignments: Mapping[str, ExecutionAssignment],
+    configurations_by_id: Mapping[str, ColabRemoteConfiguration],
+    colab_service: ColabService,
+    status_callback: SetupStatusCallback | None,
+    environment_status_callback: EnvironmentSetupStatusCallback | None,
+    cancellation_check: Callable[[], bool] | None,
+) -> dict[tuple[str, int], ColabLeaseRecord]:
+    """Acquire every selected Colab slot, concurrently when more than one is needed."""
+    total_slots = len(ordered_slots)
+
+    def acquire_one(
+        slot_number: int,
+        slot_key: tuple[str, int],
+        component_ids: list[str],
+    ) -> ColabLeaseRecord:
+        """Acquire one Colab slot and emit its setup progress."""
+        configuration_id, slot_index = slot_key
         configuration = configurations_by_id[configuration_id]
         reporter = _SlotStatusReporter(
             environment_id=assignments[component_ids[0]].environment_id,
             current=slot_number - 1,
-            total=len(ordered_slots),
+            total=total_slots,
             status_callback=status_callback,
             environment_status_callback=environment_status_callback,
         )
@@ -144,19 +201,58 @@ def prepare_selected_colab_capacity(
             reporter,
             cancellation_check,
         )
-        leases_by_environment[lease.environment_id] = lease
-        _bind_assignments_to_lease(assignments, component_ids, lease, configuration)
         reporter.environment_id = lease.environment_id
         reporter.current = slot_number
         reporter("Colab worker ready; preparing remote assets next")
-    return leases_by_environment
+        return lease
+
+    if total_slots == 1:
+        slot_key, component_ids = ordered_slots[0]
+        return {slot_key: acquire_one(1, slot_key, component_ids)}
+
+    logger.info(
+        "Acquiring %d Google Colab capacity slot(s) concurrently.",
+        total_slots,
+    )
+    with ThreadPoolExecutor(
+        max_workers=min(8, total_slots),
+        thread_name_prefix="comfy-colab-acquire",
+    ) as executor:
+        futures = {
+            slot_key: executor.submit(acquire_one, slot_number, slot_key, component_ids)
+            for slot_number, (slot_key, component_ids) in enumerate(
+                ordered_slots,
+                start=1,
+            )
+        }
+        return {slot_key: future.result() for slot_key, future in futures.items()}
+
+
+def _desired_mapped_slot_count(
+    *,
+    component_id: str,
+    capacity_limit: int,
+    mapped_item_counts: Mapping[str, int] | None,
+) -> int:
+    """Return how many distinct runtimes to acquire for one mapped component."""
+    desired = max(1, capacity_limit)
+    if mapped_item_counts is not None:
+        known_items = mapped_item_counts.get(component_id)
+        if known_items is not None and known_items > 0:
+            desired = min(desired, known_items)
+    return desired
 
 
 def _selected_colab_slots(
     assignments: dict[str, ExecutionAssignment],
-) -> dict[tuple[str, int], list[str]]:
+    *,
+    configurations_by_id: Mapping[str, ColabRemoteConfiguration] | None = None,
+    mapped_component_ids: set[str] | frozenset[str] = frozenset(),
+    mapped_item_counts: Mapping[str, int] | None = None,
+) -> tuple[dict[tuple[str, int], list[str]], dict[str, list[tuple[str, int]]]]:
     """Group planned Colab components by configuration and capacity slot."""
     selected: dict[tuple[str, int], list[str]] = defaultdict(list)
+    component_slots: dict[str, list[tuple[str, int]]] = {}
     for component_id, assignment in assignments.items():
         if assignment.provider is not ExecutionProvider.COLAB:
             continue
@@ -164,10 +260,36 @@ def _selected_colab_slots(
             raise ModalPromptValidationError(
                 "Google Colab assignment is missing its configuration identity."
             )
-        selected[(assignment.configuration_id, assignment.capacity_slot_index)].append(
-            component_id
+        primary_slot = (assignment.configuration_id, assignment.capacity_slot_index)
+        slots_for_component = [primary_slot]
+        configuration = (
+            configurations_by_id.get(assignment.configuration_id)
+            if configurations_by_id is not None
+            else None
         )
-    return selected
+        if component_id in mapped_component_ids and configuration is not None:
+            desired_lanes = _desired_mapped_slot_count(
+                component_id=component_id,
+                capacity_limit=configuration.capacity_limit,
+                mapped_item_counts=mapped_item_counts,
+            )
+            for candidate_slot in range(configuration.capacity_limit):
+                if len(slots_for_component) >= desired_lanes:
+                    break
+                slot_key = (assignment.configuration_id, candidate_slot)
+                if slot_key not in slots_for_component:
+                    slots_for_component.append(slot_key)
+            if len(slots_for_component) > 1:
+                logger.info(
+                    "Expanding mapped Colab component=%s configuration=%s to %d capacity slot(s).",
+                    component_id,
+                    configuration.display_name,
+                    len(slots_for_component),
+                )
+        component_slots[component_id] = slots_for_component
+        for slot_key in slots_for_component:
+            selected[slot_key].append(component_id)
+    return selected, component_slots
 
 
 class _SlotStatusReporter:

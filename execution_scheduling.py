@@ -771,6 +771,8 @@ def _plan_component_execution(
     plan_callback: ExecutionPlanStatusCallback | None = None,
     occupied_environment_ids: frozenset[str] = frozenset(),
     cancellation_check: Callable[[], bool] | None = None,
+    mapped_component_ids: set[str] | frozenset[str] = frozenset(),
+    mapped_item_counts: Mapping[str, int] | None = None,
 ) -> ComponentExecutionPlan:
     """Plan through connected configurations or synthesize the legacy behavior."""
     try:
@@ -802,6 +804,8 @@ def _plan_component_execution(
         occupied_environment_ids=occupied_environment_ids,
         resolved_llm_profiles=resolved_llm_profiles,
         cancellation_check=cancellation_check,
+        mapped_component_ids=mapped_component_ids,
+        mapped_item_counts=mapped_item_counts,
     )
 
 
@@ -818,6 +822,8 @@ def _plan_configured_component_execution(
     occupied_environment_ids: frozenset[str] = frozenset(),
     resolved_llm_profiles: Mapping[str, Any] | None = None,
     cancellation_check: Callable[[], bool] | None = None,
+    mapped_component_ids: set[str] | frozenset[str] = frozenset(),
+    mapped_item_counts: Mapping[str, int] | None = None,
 ) -> ComponentExecutionPlan:
     """Resolve and prepare a capacity-aware plan from connected configurations."""
     configurations_by_id = {
@@ -918,6 +924,14 @@ def _plan_configured_component_execution(
             safe_configurations,
         )
 
+    effective_mapped_ids = set(mapped_component_ids) | {
+        component.representative_node_id
+        for component in components
+        if component.mapped_boundary_input_name
+        or component.mapped_boundary_inputs
+        or component.mapped_node_ids
+    }
+    mapped_lane_environment_ids: dict[str, tuple[str, ...]] = {}
     vast_leases = _prepare_selected_vast_capacity(
         assignments=assignments,
         configuration_set=configuration_set,
@@ -926,6 +940,9 @@ def _plan_configured_component_execution(
         vast_service=vast_service,
         status_callback=status_callback,
         environment_status_callback=environment_status_callback,
+        mapped_component_ids=effective_mapped_ids,
+        mapped_item_counts=mapped_item_counts,
+        mapped_lane_environment_ids=mapped_lane_environment_ids,
     )
     colab_leases = prepare_selected_colab_capacity(
         assignments=assignments,
@@ -934,6 +951,9 @@ def _plan_configured_component_execution(
         status_callback=status_callback,
         environment_status_callback=environment_status_callback,
         cancellation_check=cancellation_check,
+        mapped_component_ids=effective_mapped_ids,
+        mapped_item_counts=mapped_item_counts,
+        mapped_lane_environment_ids=mapped_lane_environment_ids,
     )
     if plan_callback is not None and (vast_leases or colab_leases):
         plan_callback(
@@ -958,6 +978,7 @@ def _plan_configured_component_execution(
         vast_leases_by_environment=vast_leases,
         colab_service=colab_service,
         colab_leases_by_environment=colab_leases,
+        mapped_lane_environment_ids_by_component=mapped_lane_environment_ids,
         resolved_llm_profiles=dict(resolved_llm_profiles or {}),
     )
 
@@ -1310,6 +1331,51 @@ def _apply_historical_execution_estimates(
         )
 
 
+def _selected_vast_slots(
+    assignments: Mapping[str, ExecutionAssignment],
+    *,
+    configurations_by_id: Mapping[str, VastRemoteConfiguration],
+    mapped_component_ids: set[str] | frozenset[str] = frozenset(),
+    mapped_item_counts: Mapping[str, int] | None = None,
+) -> tuple[dict[tuple[str, int], list[str]], dict[str, list[tuple[str, int]]]]:
+    """Group planned Vast components by configuration and capacity slot."""
+    selected_slots: dict[tuple[str, int], list[str]] = defaultdict(list)
+    component_slots: dict[str, list[tuple[str, int]]] = {}
+    for component_id, assignment in assignments.items():
+        if assignment.provider is not ExecutionProvider.VAST:
+            continue
+        if assignment.configuration_id is None:
+            raise ModalPromptValidationError(
+                "Vast assignment is missing its configuration identity."
+            )
+        primary_slot = (assignment.configuration_id, assignment.capacity_slot_index)
+        slots_for_component = [primary_slot]
+        configuration = configurations_by_id.get(assignment.configuration_id)
+        if component_id in mapped_component_ids and configuration is not None:
+            desired_lanes = max(1, configuration.capacity_limit)
+            if mapped_item_counts is not None:
+                known_items = mapped_item_counts.get(component_id)
+                if known_items is not None and known_items > 0:
+                    desired_lanes = min(desired_lanes, known_items)
+            for candidate_slot in range(configuration.capacity_limit):
+                if len(slots_for_component) >= desired_lanes:
+                    break
+                slot_key = (assignment.configuration_id, candidate_slot)
+                if slot_key not in slots_for_component:
+                    slots_for_component.append(slot_key)
+            if len(slots_for_component) > 1:
+                logger.info(
+                    "Expanding mapped Vast.ai component=%s configuration=%s to %d capacity slot(s).",
+                    component_id,
+                    configuration.display_name,
+                    len(slots_for_component),
+                )
+        component_slots[component_id] = slots_for_component
+        for slot_key in slots_for_component:
+            selected_slots[slot_key].append(component_id)
+    return selected_slots, component_slots
+
+
 def _prepare_selected_vast_capacity(
     *,
     assignments: dict[str, ExecutionAssignment],
@@ -1319,19 +1385,22 @@ def _prepare_selected_vast_capacity(
     vast_service: VastService | None,
     status_callback: SetupStatusCallback | None = None,
     environment_status_callback: EnvironmentSetupStatusCallback | None = None,
+    mapped_component_ids: set[str] | frozenset[str] = frozenset(),
+    mapped_item_counts: Mapping[str, int] | None = None,
+    mapped_lane_environment_ids: dict[str, tuple[str, ...]] | None = None,
 ) -> dict[str, Any]:
     """Acquire only Vast slots selected by the completed provider-neutral plan."""
-    selected_slots: dict[tuple[str, int], list[str]] = defaultdict(list)
-    for component_id, assignment in assignments.items():
-        if assignment.provider is not ExecutionProvider.VAST:
-            continue
-        if assignment.configuration_id is None:
-            raise ModalPromptValidationError(
-                "Vast assignment is missing its configuration identity."
-            )
-        selected_slots[
-            (assignment.configuration_id, assignment.capacity_slot_index)
-        ].append(component_id)
+    configurations_by_id = {
+        configuration.configuration_id: configuration
+        for configuration in configuration_set.configurations
+        if isinstance(configuration, VastRemoteConfiguration)
+    }
+    selected_slots, component_slots = _selected_vast_slots(
+        assignments,
+        configurations_by_id=configurations_by_id,
+        mapped_component_ids=mapped_component_ids,
+        mapped_item_counts=mapped_item_counts,
+    )
     if not selected_slots:
         return {}
     if vast_service is None:
@@ -1339,18 +1408,18 @@ def _prepare_selected_vast_capacity(
             "Vast capacity was selected without an initialized Vast service."
         )
 
-    configurations_by_id = {
-        configuration.configuration_id: configuration
-        for configuration in configuration_set.configurations
-        if isinstance(configuration, VastRemoteConfiguration)
-    }
     leases_by_environment: dict[str, Any] = {}
     ordered_slots = sorted(selected_slots.items())
     total_slots = len(ordered_slots)
-    for slot_number, ((configuration_id, slot_index), component_ids) in enumerate(
-        ordered_slots,
-        start=1,
-    ):
+    leases_by_slot: dict[tuple[str, int], Any] = {}
+
+    def acquire_one(
+        slot_number: int,
+        slot_key: tuple[str, int],
+        component_ids: list[str],
+    ) -> tuple[Any, VastProfileQuote]:
+        """Acquire one Vast capacity slot and emit setup progress."""
+        configuration_id, slot_index = slot_key
         configuration = configurations_by_id[configuration_id]
         planned_environment_id = assignments[component_ids[0]].environment_id
         quote = _quote_selected_vast_slot(
@@ -1394,20 +1463,6 @@ def _prepare_selected_vast_capacity(
                 f"Unable to acquire Vast.ai capacity for configuration "
                 f"{configuration.display_name!r} slot {slot_index}: {exc}"
             ) from exc
-        leases_by_environment[lease.environment_id] = lease
-        cost_share = quote.predicted_incremental_cost_usd / len(component_ids)
-        for component_id in component_ids:
-            assignment = assignments[component_id]
-            assignments[component_id] = replace(
-                assignment,
-                environment_id=lease.environment_id,
-                predicted_cost_usd=cost_share,
-                reasons=assignment.reasons
-                + (
-                    f"Vast profile {configuration.display_name}",
-                    f"Vast capacity slot {slot_index}",
-                ),
-            )
         _emit_vast_capacity_status(
             environment_id=lease.environment_id,
             message=f"Vast.ai capacity {slot_number} of {total_slots} is ready",
@@ -1417,6 +1472,63 @@ def _prepare_selected_vast_capacity(
             status_callback=status_callback,
             environment_status_callback=environment_status_callback,
         )
+        return lease, quote
+
+    if total_slots == 1:
+        slot_key, component_ids = ordered_slots[0]
+        results_by_slot = {slot_key: acquire_one(1, slot_key, component_ids)}
+    else:
+        logger.info(
+            "Acquiring %d Vast.ai capacity slot(s) concurrently.",
+            total_slots,
+        )
+        with ThreadPoolExecutor(
+            max_workers=min(8, total_slots),
+            thread_name_prefix="comfy-vast-acquire",
+        ) as executor:
+            futures = {
+                slot_key: executor.submit(
+                    acquire_one, slot_number, slot_key, component_ids
+                )
+                for slot_number, (slot_key, component_ids) in enumerate(
+                    ordered_slots,
+                    start=1,
+                )
+            }
+            results_by_slot = {
+                slot_key: future.result() for slot_key, future in futures.items()
+            }
+
+    for (configuration_id, slot_index), component_ids in ordered_slots:
+        lease, quote = results_by_slot[(configuration_id, slot_index)]
+        leases_by_slot[(configuration_id, slot_index)] = lease
+        leases_by_environment[lease.environment_id] = lease
+        configuration = configurations_by_id[configuration_id]
+        primary_component_ids = [
+            component_id
+            for component_id in component_ids
+            if assignments[component_id].capacity_slot_index == slot_index
+        ]
+        if primary_component_ids:
+            cost_share = quote.predicted_incremental_cost_usd / len(primary_component_ids)
+            for component_id in primary_component_ids:
+                assignment = assignments[component_id]
+                assignments[component_id] = replace(
+                    assignment,
+                    environment_id=lease.environment_id,
+                    predicted_cost_usd=cost_share,
+                    reasons=assignment.reasons
+                    + (
+                        f"Vast profile {configuration.display_name}",
+                        f"Vast capacity slot {slot_index}",
+                    ),
+                )
+    if mapped_lane_environment_ids is not None:
+        for component_id, slots in component_slots.items():
+            if len(slots) > 1:
+                mapped_lane_environment_ids[component_id] = tuple(
+                    leases_by_slot[slot_key].environment_id for slot_key in slots
+                )
     return leases_by_environment
 
 
