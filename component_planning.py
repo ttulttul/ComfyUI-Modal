@@ -1055,8 +1055,14 @@ def _mark_remote_to_remote_session_boundaries(
     components: list[RemoteComponentPlan],
     nodes_module: Any,
     assignments_by_component_id: Mapping[str, ExecutionAssignment],
+    multi_runtime_component_ids: frozenset[str] = frozenset(),
 ) -> set[str]:
-    """Keep only same-environment remote edges in provider-local session storage."""
+    """Keep only same-environment remote edges in provider-local session storage.
+
+    A component in ``multi_runtime_component_ids`` spreads its items across
+    several provider runtimes, so a provider-local reference made on one of them
+    is unreadable on the others. Its edges always cross through ComfyUI.
+    """
     consumers = _build_consumer_map(prompt)
     component_id_by_node_id = {
         node_id: component.representative_node_id
@@ -1100,11 +1106,11 @@ def _mark_remote_to_remote_session_boundaries(
                 component_id_by_node_id[consumer.node_id]
                 for consumer in remote_consumers
             }
-            cross_environment_consumers = sorted(
-                consumer_component_id
-                for consumer_component_id in consumer_component_ids
-                if assignments_by_component_id[consumer_component_id].environment_id
-                != producer_assignment.environment_id
+            cross_environment_consumers = _cross_environment_consumers(
+                producer_component_id=component.representative_node_id,
+                consumer_component_ids=consumer_component_ids,
+                assignments_by_component_id=assignments_by_component_id,
+                multi_runtime_component_ids=multi_runtime_component_ids,
             )
             if cross_environment_consumers:
                 logger.info(
@@ -1221,6 +1227,28 @@ def _mark_remote_to_remote_session_boundaries(
     return _remote_session_component_ids(
         components=components,
         session_sources=session_sources,
+    )
+
+
+def _cross_environment_consumers(
+    *,
+    producer_component_id: str,
+    consumer_component_ids: set[str],
+    assignments_by_component_id: Mapping[str, ExecutionAssignment],
+    multi_runtime_component_ids: frozenset[str],
+) -> list[str]:
+    """Return consumer components that cannot read the producer's provider-local refs."""
+    if producer_component_id in multi_runtime_component_ids:
+        return sorted(consumer_component_ids)
+    producer_environment_id = assignments_by_component_id[
+        producer_component_id
+    ].environment_id
+    return sorted(
+        consumer_component_id
+        for consumer_component_id in consumer_component_ids
+        if consumer_component_id in multi_runtime_component_ids
+        or assignments_by_component_id[consumer_component_id].environment_id
+        != producer_environment_id
     )
 
 

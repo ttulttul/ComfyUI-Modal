@@ -151,6 +151,14 @@ def test_connected_modal_configurations_replace_global_single_gpu_choice(
     }
 
 
+_FAKE_VAST_INSTANCE_IDS = {
+    ("vast-broad", 0): 1,
+    ("vast-broad", 1): 2,
+    ("vast-premium", 0): 3,
+}
+"""Stable fake Vast instance ids; slots are now acquired concurrently in any order."""
+
+
 def test_vast_capacity_is_quoted_globally_and_acquired_only_after_assignment(
     api_intercept_module: Any,
     execution_scheduling_module: Any,
@@ -220,9 +228,7 @@ def test_vast_capacity_is_quoted_globally_and_acquired_only_after_assignment(
             """Create one concrete lease after all assignments have succeeded."""
             profile = quote.profile
             events.append(("acquire", profile.profile_name, slot))
-            instance_id = len(
-                [event for event in events if event[0] == "acquire"]
-            )
+            instance_id = _FAKE_VAST_INSTANCE_IDS[(profile.profile_name, slot)]
             profile_id = (
                 profile.profile_id
                 if slot == 0
@@ -277,7 +283,7 @@ def test_vast_capacity_is_quoted_globally_and_acquired_only_after_assignment(
         ),
     )
 
-    acquisitions = [event for event in events if event[0] == "acquire"]
+    acquisitions = sorted(event for event in events if event[0] == "acquire")
     assert acquisitions == [
         ("acquire", "vast-broad", 0),
         ("acquire", "vast-broad", 1),
