@@ -360,3 +360,46 @@ def test_main_reports_safe_r2_error_code_without_exposing_response_body(
     assert "secret" not in captured.err
     assert secret_message not in captured.err
     assert "cloudflarestorage.com" not in captured.err
+
+
+class _HeaderSession(FakeSession):
+    """Expose a requests-style default header mapping."""
+
+    def __init__(self, downloads: list[FakeResponse] | None = None) -> None:
+        """Start with no default headers."""
+        super().__init__(downloads)
+        self.headers: dict[str, str] = {}
+
+
+def test_download_sends_a_controller_issued_bearer_token(
+    r2_materializer_module: Any,
+    tmp_path: Path,
+) -> None:
+    """GCS grants authorize by header, so the token must reach the request session."""
+    payload = b"gcs-model-bytes"
+    session = _HeaderSession([FakeResponse(payload)])
+    request = _download_request(tmp_path / "storage", payload)
+    request["download"]["url"] = "https://storage.googleapis.com/bucket/key"
+    request["download"]["allowed_host"] = "storage.googleapis.com"
+    request["download"]["bearer_token"] = "ya29.single-object"
+
+    r2_materializer_module.materialize_download(request, session=session)
+
+    assert session.headers == {"Authorization": "Bearer ya29.single-object"}
+
+
+@pytest.mark.parametrize("token", ["", "two words", "line\nbreak", 7])
+def test_malformed_bearer_tokens_are_rejected_before_any_request(
+    r2_materializer_module: Any,
+    tmp_path: Path,
+    token: object,
+) -> None:
+    """A token that could split a header line never reaches the network."""
+    session = _HeaderSession([FakeResponse(b"x")])
+    request = _download_request(tmp_path / "storage", b"x")
+    request["download"]["bearer_token"] = token
+
+    with pytest.raises(ValueError, match="bearer token"):
+        r2_materializer_module.materialize_download(request, session=session)
+
+    assert session.get_calls == []

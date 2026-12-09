@@ -56,6 +56,7 @@ try:
     from .progressive_preview_node import RemoteProgressivePreview
     from .remote_configuration_nodes import (
         ColabConfiguration,
+        GcsStorageConfiguration,
         ModalConfiguration,
         R2StorageConfiguration,
         RemoteExecutionConfigurator,
@@ -76,6 +77,7 @@ except ModuleNotFoundError:  # pragma: no cover - used during local non-Comfy im
     RemoteProgressivePreview = None  # type: ignore[assignment]
     ColabConfiguration = None  # type: ignore[assignment]
     ModalConfiguration = None  # type: ignore[assignment]
+    GcsStorageConfiguration = None  # type: ignore[assignment]
     R2StorageConfiguration = None  # type: ignore[assignment]
     RemoteExecutionConfigurator = None  # type: ignore[assignment]
     SshConfiguration = None  # type: ignore[assignment]
@@ -113,6 +115,7 @@ else:
                 ColabConfiguration,
                 SshConfiguration,
                 R2StorageConfiguration,
+                GcsStorageConfiguration,
                 SynchronizeFolder,
                 RemoteExecutionConfigurator,
                 VastAILeaseConfiguration,
@@ -136,6 +139,7 @@ __all__ = [
     "ModalUniversalExecutor",
     "RemoteExecutionConfigurator",
     "RemoteProgressivePreview",
+    "GcsStorageConfiguration",
     "R2StorageConfiguration",
     "SshConfiguration",
     "VastConfiguration",

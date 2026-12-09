@@ -32,6 +32,7 @@ const LOCAL_MODAL_NODE_IDS = new Set([
   "SshRemoteConfiguration",
   "ColabRemoteConfiguration",
   "R2StorageBackingConfiguration",
+  "GcsStorageBackingConfiguration",
   "SynchronizeFolderConfiguration",
   "RemoteExecutionConfigurator",
 ]);
@@ -3750,6 +3751,9 @@ function remoteStorageProviderLabel(provider) {
   if (provider === "cloudflare_r2") {
     return "Cloudflare R2";
   }
+  if (provider === "google_cloud_storage") {
+    return "Google Cloud Storage";
+  }
   return String(provider || "Storage backend")
     .replaceAll("_", " ")
     .replace(/\b\w/g, (character) => character.toUpperCase());
@@ -3845,6 +3849,16 @@ function remoteConfiguratorStorageEntries(configurations) {
         if (keyPrefix) {
           details.push({ label: "Key prefix", value: keyPrefix });
         }
+      } else if (provider === "google_cloud_storage") {
+        details.push(
+          { label: "Bucket", value: String(configuration?.bucket ?? "—") },
+          { label: "Project", value: String(configuration?.project_id ?? "—") },
+          { label: "Sign-in", value: "Google Colab account" },
+          {
+            label: "Cache policy",
+            value: remoteStorageWriteBackLabel(configuration?.write_back_mode),
+          },
+        );
       }
       return {
         configurationId: String(configuration?.configuration_id ?? ""),

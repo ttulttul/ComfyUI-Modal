@@ -130,6 +130,57 @@ class R2StorageBackingConfiguration(StorageBackingConfiguration):
         }
 
 
+@dataclass(frozen=True)
+class GcsStorageBackingConfiguration(StorageBackingConfiguration):
+    """Reference one Google Cloud Storage bucket reached through the Colab sign-in."""
+
+    project_id: str
+    bucket: str
+    key_prefix: str = "comfy-modal-cache/v1/blobs/sha256"
+    write_back_mode: str = "async"
+
+    def __post_init__(self) -> None:
+        """Validate non-secret GCS workflow metadata."""
+        super().__post_init__()
+        if not self.project_id or not self.bucket:
+            raise ValueError(
+                "Google Cloud Storage Configuration needs a Google Cloud project ID "
+                "and a bucket name."
+            )
+        self.cache_configuration()
+
+    def cache_configuration(self) -> Any:
+        """Return the validated controller-side cache location."""
+        if __package__:
+            from .gcs_cache import GcsCacheConfiguration
+        else:  # pragma: no cover - direct debugging imports.
+            from gcs_cache import GcsCacheConfiguration
+        return GcsCacheConfiguration(
+            project_id=self.project_id,
+            bucket=self.bucket,
+            key_prefix=self.key_prefix,
+            write_back_mode=self.write_back_mode,
+        )
+
+    @property
+    def storage_provider(self) -> str:
+        """Return the Google Cloud Storage provider identifier."""
+        return "google_cloud_storage"
+
+    def to_safe_dict(self) -> dict[str, Any]:
+        """Return GCS metadata; it never contains credentials."""
+        return {
+            "configuration_id": self.configuration_id,
+            "display_name": self.display_name,
+            "configuration_kind": "storage",
+            "storage_provider": self.storage_provider,
+            "project_id": self.project_id,
+            "bucket": self.bucket,
+            "key_prefix": self.key_prefix,
+            "write_back_mode": self.write_back_mode,
+        }
+
+
 def normalize_synchronized_folder_path(raw_path: str) -> str:
     """Return a canonical ComfyUI-relative POSIX folder path or raise ValueError."""
     candidate = str(raw_path).strip().replace("\\", "/").strip("/")
@@ -390,6 +441,11 @@ class RemoteConfigurationSet:
                 "Each storage provider may appear only once in a Remote Execution "
                 "Configurator."
             )
+        if len(storage_providers) > 1:
+            raise ValueError(
+                "Connect only one shared model cache (R2 or Google Cloud Storage) "
+                "to a Remote Execution Configurator."
+            )
         folder_paths = [folder.folder_path for folder in self.synchronized_folders]
         if len(folder_paths) != len(set(folder_paths)):
             raise ValueError(
@@ -433,6 +489,7 @@ class RemoteConfigurationSet:
 
 __all__ = [
     "ColabRemoteConfiguration",
+    "GcsStorageBackingConfiguration",
     "ModalRemoteConfiguration",
     "RemoteConfiguration",
     "RemoteConfigurationSet",

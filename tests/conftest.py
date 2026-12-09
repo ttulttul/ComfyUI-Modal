@@ -310,6 +310,12 @@ def r2_cache_module(extension_package: object) -> object:
 
 
 @pytest.fixture(scope="session")
+def gcs_cache_module(extension_package: object) -> object:
+    """Return the controller-side Google Cloud Storage cache module."""
+    return importlib.import_module(f"{PACKAGE_NAME}.gcs_cache")
+
+
+@pytest.fixture(scope="session")
 def r2_materializer_module(extension_package: object) -> object:
     """Return the worker-side signed R2 transfer module."""
     return importlib.import_module(f"{PACKAGE_NAME}.remote.r2_materializer")

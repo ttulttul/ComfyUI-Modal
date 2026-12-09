@@ -24,7 +24,7 @@ if __package__:
     from .huggingface_assets import HuggingFaceAssetRegistry
     from .huggingface_discovery import HuggingFaceAssetDiscovery
     from .runtime_environment import build_vast_runtime_identity
-    from .r2_cache import R2CacheClient
+    from .r2_cache import BackingCacheClient, R2CacheClient
     from .settings import ModalSyncSettings, discover_comfyui_user_directory
     from .sync_engine import ModalAssetSyncEngine
     from .vast_api import VastApiClient, VastApiError, VastInstanceNotFoundError
@@ -65,7 +65,7 @@ else:  # pragma: no cover - direct debugging imports.
     from huggingface_assets import HuggingFaceAssetRegistry
     from huggingface_discovery import HuggingFaceAssetDiscovery
     from runtime_environment import build_vast_runtime_identity
-    from r2_cache import R2CacheClient
+    from r2_cache import BackingCacheClient, R2CacheClient
     from settings import ModalSyncSettings, discover_comfyui_user_directory
     from sync_engine import ModalAssetSyncEngine
     from vast_api import VastApiClient, VastApiError, VastInstanceNotFoundError
@@ -166,7 +166,7 @@ class VastService:
         runtime_configuration: VastRuntimeConfiguration,
         registry: VastLeaseRegistry,
         identity_file: Path | None = None,
-        r2_cache: R2CacheClient | None = None,
+        r2_cache: BackingCacheClient | None = None,
         image_builder: VastWorkerImageBuilder | None = None,
         update_process_environment: bool = False,
     ) -> None:

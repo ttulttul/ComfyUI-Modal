@@ -27,6 +27,7 @@ _READ_TIMEOUT_SECONDS = 120.0
 _RETRIABLE_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504})
 _SHA256_HEX_CHARACTERS = frozenset("0123456789abcdef")
 _MAX_ERROR_RESPONSE_BYTES = 64 * 1024
+_MAX_BEARER_TOKEN_CHARACTERS = 8192
 _R2_ERROR_CODE_PATTERN = re.compile(
     rb"<(?:[A-Za-z0-9_.-]+:)?Code>\s*([A-Za-z][A-Za-z0-9]{0,63})\s*"
     rb"</(?:[A-Za-z0-9_.-]+:)?Code>"
@@ -157,6 +158,24 @@ def _validated_url(value: object, allowed_host: str) -> str:
     return value
 
 
+def _authorize_session(
+    session: requests.Session,
+    section: Mapping[str, Any],
+) -> None:
+    """Send a controller-issued object-scoped bearer token when the cache uses one."""
+    token = section.get("bearer_token")
+    if token is None:
+        return
+    if (
+        not isinstance(token, str)
+        or not token
+        or len(token) > _MAX_BEARER_TOKEN_CHARACTERS
+        or any(character.isspace() or not character.isprintable() for character in token)
+    ):
+        raise ValueError("Materializer bearer token is malformed.")
+    session.headers["Authorization"] = f"Bearer {token}"
+
+
 def _temporary_path(target_path: Path) -> Path:
     """Return the stable resumable temporary path for one target."""
     return target_path.with_name(f".{target_path.name}.r2.part")
@@ -270,6 +289,7 @@ def materialize_download(
     target.target_path.parent.mkdir(parents=True, exist_ok=True)
     temporary_path = _temporary_path(target.target_path)
     active_session = session or requests.Session()
+    _authorize_session(active_session, download)
     try:
         for attempt in range(_RETRY_ATTEMPTS):
             try:
@@ -307,6 +327,7 @@ def materialize_preflight(
     allowed_host = _required_string(preflight, "allowed_host")
     url = _validated_url(preflight.get("url"), allowed_host)
     active_session = session or requests.Session()
+    _authorize_session(active_session, preflight)
     try:
         for attempt in range(_RETRY_ATTEMPTS):
             try:
@@ -447,6 +468,7 @@ def materialize_upload(
         raise ValueError("R2 upload plan must contain at least one URL.")
     urls = tuple(_validated_url(url, allowed_host) for url in raw_urls)
     active_session = session or requests.Session()
+    _authorize_session(active_session, upload)
     try:
         if mode == "single":
             if len(urls) != 1:

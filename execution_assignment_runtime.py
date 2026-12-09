@@ -13,11 +13,12 @@ if __package__:
         ExecutionAssignment,
         ExecutionProvider,
     )
-    from .r2_cache import R2CacheClient
+    from .r2_cache import BackingCacheClient, R2CacheClient
     from .r2_credentials import R2CredentialStore
     from .remote_configurations import (
         ColabRemoteConfiguration,
         ModalRemoteConfiguration,
+        GcsStorageBackingConfiguration,
         R2StorageBackingConfiguration,
         RemoteConfigurationSet,
         SshRemoteConfiguration,
@@ -34,11 +35,12 @@ else:  # pragma: no cover - flat import inside the Modal container.
         ExecutionAssignment,
         ExecutionProvider,
     )
-    from r2_cache import R2CacheClient
+    from r2_cache import BackingCacheClient, R2CacheClient
     from r2_credentials import R2CredentialStore
     from remote_configurations import (
         ColabRemoteConfiguration,
         ModalRemoteConfiguration,
+        GcsStorageBackingConfiguration,
         R2StorageBackingConfiguration,
         RemoteConfigurationSet,
         SshRemoteConfiguration,
@@ -57,7 +59,7 @@ def _ssh_sync_engine(
     *,
     host: SshHostConfig,
     settings: ModalSyncSettings,
-    r2_cache: R2CacheClient | None = None,
+    r2_cache: BackingCacheClient | None = None,
 ) -> ModalAssetSyncEngine:
     """Build a content-addressed sync engine for one SSH Docker host."""
     ssh_settings = replace(
@@ -99,10 +101,17 @@ def _ssh_sync_engine(
 
 def _workflow_r2_cache(
     configuration_set: RemoteConfigurationSet | None,
-) -> R2CacheClient | None:
-    """Resolve the connected R2 backing through its opaque OS-keyring reference."""
+) -> BackingCacheClient | None:
+    """Resolve the connected shared model cache: R2 or Google Cloud Storage."""
     if configuration_set is None:
         return None
+    gcs_configurations = [
+        configuration
+        for configuration in configuration_set.storage_configurations
+        if isinstance(configuration, GcsStorageBackingConfiguration)
+    ]
+    if gcs_configurations:
+        return _workflow_gcs_cache(gcs_configurations[0])
     r2_configurations = [
         configuration
         for configuration in configuration_set.storage_configurations
@@ -116,6 +125,38 @@ def _workflow_r2_cache(
     except (RuntimeError, ValueError) as exc:
         raise ModalPromptValidationError(str(exc)) from exc
     return R2CacheClient(configuration)
+
+
+def _workflow_gcs_cache(storage: GcsStorageBackingConfiguration) -> BackingCacheClient:
+    """Build the GCS cache authorized by the Colab CLI's Google sign-in."""
+    if __package__:
+        from .colab_cli import ColabCli
+        from .colab_cli_install import find_colab_binary
+        from .gcs_cache import ColabCliAccessTokenSource, GcsCacheClient
+        from .settings import discover_comfyui_user_directory, get_settings
+    else:  # pragma: no cover - flat import inside the Modal container.
+        from colab_cli import ColabCli
+        from colab_cli_install import find_colab_binary
+        from gcs_cache import ColabCliAccessTokenSource, GcsCacheClient
+        from settings import discover_comfyui_user_directory, get_settings
+
+    user_directory = discover_comfyui_user_directory(get_settings())
+    binary = find_colab_binary(user_directory) if user_directory is not None else None
+    if binary is None:
+        raise ModalPromptValidationError(
+            "Google Cloud Storage Configuration uses the Google Colab sign-in, but "
+            "the Colab CLI is not installed. Click Login on a Google Colab "
+            "Configuration node first."
+        )
+    logger.info(
+        "Using Google Cloud Storage cache bucket=%s project=%s.",
+        storage.bucket,
+        storage.project_id,
+    )
+    return GcsCacheClient(
+        configuration=storage.cache_configuration(),
+        token_source=ColabCliAccessTokenSource(ColabCli.from_environment(binary=binary)),
+    )
 
 
 def _stamp_execution_assignment(

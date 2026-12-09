@@ -448,6 +448,37 @@ class ColabLeaseManager:
             ),
         )
 
+    def clear_stale_activity(self) -> tuple[str, ...]:
+        """Forget busy counts a previous ComfyUI process left behind.
+
+        Activity is persisted, so a process killed mid-workflow leaves its
+        runtimes marked busy forever and the reaper would never stop them. Call
+        this only at startup, when no invocation of this owner can be running.
+        The idle clock restarts from the last recorded activity.
+        """
+        cleared: list[str] = []
+        for lease in self.registry.load():
+            if lease.owner_id != self.owner_id or lease.active_invocations == 0:
+                continue
+            self.registry.update(
+                lease.session_name,
+                lambda stale: replace(
+                    stale,
+                    active_invocations=0,
+                    idle_deadline_epoch=(
+                        stale.last_activity_epoch + stale.idle_retention_seconds
+                    ),
+                ),
+            )
+            logger.warning(
+                "Cleared %d stale active invocation(s) on Colab runtime session=%s "
+                "left by an earlier ComfyUI process.",
+                lease.active_invocations,
+                lease.session_name,
+            )
+            cleared.append(lease.session_name)
+        return tuple(cleared)
+
     def stop(self, session_name: str) -> ColabLeaseRecord | None:
         """Release one runtime at Colab and forget it locally."""
         lease = self.registry.get(session_name)

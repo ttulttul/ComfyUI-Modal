@@ -18,6 +18,7 @@ if __package__:
     from .huggingface_assets import HuggingFaceAssetRegistry, HuggingFaceAssetSource
     from .huggingface_discovery import HuggingFaceAssetDiscovery
     from .r2_cache import (
+        BackingCacheClient,
         R2CacheClient,
         R2CacheError,
         R2DownloadRequest,
@@ -72,6 +73,7 @@ else:  # pragma: no cover - flat import inside the Modal container.
     from huggingface_assets import HuggingFaceAssetRegistry, HuggingFaceAssetSource
     from huggingface_discovery import HuggingFaceAssetDiscovery
     from r2_cache import (
+        BackingCacheClient,
         R2CacheClient,
         R2CacheError,
         R2DownloadRequest,
@@ -178,7 +180,7 @@ class ModalAssetSyncEngine:
     sync_index: SyncIndexBackend | None = None
     huggingface_asset_registry: HuggingFaceAssetRegistry | None = None
     huggingface_asset_discovery: HuggingFaceAssetDiscovery | None = None
-    r2_cache: R2CacheClient | None = None
+    r2_cache: BackingCacheClient | None = None
     cancellation_check: CancellationCheck | None = None
     r2_writeback_activity: Callable[[], AbstractContextManager[None]] | None = None
     remote_activity: Callable[[], AbstractContextManager[None]] | None = None
