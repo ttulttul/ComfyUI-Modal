@@ -1223,3 +1223,10 @@ The README screenshot was taken from a throwaway ComfyUI (current upstream check
 - Downloaded output files were prefixed with the Modal deployment app name, which ends in the *configured* Modal GPU (`-gpu-rtx-pro-6000`). That name is used for every back-end, so a Colab run on an L4 produced `remote-…-gpu-rtx-pro-6000-…avif`.
 - Fix: the worker now reads its first GPU's name with `nvidia-smi` (once per process) and puts it in the result envelope header as `gpu_name`. The controller builds the prefix from the install's base app name plus the slug of that name (`NVIDIA L4` → `l4`; vendor words like NVIDIA, GeForce and Tesla are dropped, and long names are capped with a hash). Envelopes from older workers have no `gpu_name`, so their files leave out the GPU instead of guessing.
 - Rule: label results with facts the worker reports about itself, never with controller-side configuration that may not describe the machine that ran the job.
+
+## 2026-12-09: Mapped cleanup lost the Colab session after all items succeeded
+
+- A 32-item mapped Colab run finished every item, copied back every output, and then failed with "Colab execution payload is missing a concrete session identity." The failing call was the remote-session cleanup sent after the last item.
+- Item payloads are deep copies of the parent, so they kept the queue-time placement (`colab_session_name`, `vast_instance_id`, `ssh_host_config`, `execution_environment_id`…). The cleanup payload and the phase-definition static payload are built from scratch through `_shared_subgraph_payload_fields`, which copied the Modal deployment fields but no provider placement. Modal never needed it; the Colab, Vast and SSH executors route on it.
+- Fix: `_shared_subgraph_payload_fields` now copies the placement keys and every `colab_*` / `vast_*` field.
+- Rule: a payload derived from scratch must carry the parent's provider placement. Tests for derived phases should cover every provider, not only Modal.
