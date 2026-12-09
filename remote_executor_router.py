@@ -75,6 +75,8 @@ class RemoteExecutorRouterClient:
         started_at = time.monotonic()
         if _requires_provider_mapped_fan_out(client, payload, kwargs):
             result = asyncio.run(_execute_provider_mapped_fan_out(client, payload, kwargs))
+        elif _replica_lane_placements(payload):
+            result = asyncio.run(_execute_on_every_lane_runtime(client, payload, kwargs))
         else:
             result = client.execute_payload(payload, kwargs)
         self._record_success(payload, time.monotonic() - started_at)
@@ -90,6 +92,8 @@ class RemoteExecutorRouterClient:
         started_at = time.monotonic()
         if _requires_provider_mapped_fan_out(client, payload, kwargs):
             result = await _execute_provider_mapped_fan_out(client, payload, kwargs)
+        elif _replica_lane_placements(payload):
+            result = await _execute_on_every_lane_runtime(client, payload, kwargs)
         else:
             result = await _execute_client_payload_async(client, payload, kwargs)
         self._record_success(payload, time.monotonic() - started_at)
@@ -218,6 +222,71 @@ async def _execute_provider_mapped_fan_out(
         invoker=invoke_with_client,
     )
     return deserialize_node_outputs(response)
+
+
+def _replica_lane_placements(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Return the other runtimes a run-once split part must also run on.
+
+    A list component spread over several Colab or Vast runtimes is split into a
+    run-once part and a per-item part. The run-once part leaves its results on
+    the runtime it ran on as provider-local references, so it must run on every
+    lane runtime for that lane's items to find them. The per-item part itself
+    (``clear_remote_session``) is fanned out separately and never replicated.
+    """
+    raw = payload.get("mapped_lane_placements")
+    if not isinstance(raw, list) or len(raw) <= 1:
+        return []
+    if payload.get("clear_remote_session") or payload.get("remote_session") is None:
+        return []
+    primary_environment_id = payload.get("execution_environment_id")
+    return [
+        dict(placement)
+        for placement in raw
+        if isinstance(placement, Mapping)
+        and placement.get("execution_environment_id") != primary_environment_id
+    ]
+
+
+def _replica_payload(
+    payload: Mapping[str, Any],
+    placement: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Return a quiet copy of one run-once payload routed to another lane runtime."""
+    replica = dict(payload)
+    replica.pop("mapped_lane_placements", None)
+    replica.update(placement)
+    replica["suppress_status_stream"] = True
+    replica["capture_remote_outputs"] = False
+    return replica
+
+
+async def _execute_on_every_lane_runtime(
+    client: RemoteExecutorClient,
+    payload: Mapping[str, Any],
+    kwargs: Mapping[str, Any],
+) -> Sequence[Any]:
+    """Run one run-once split part on its own runtime and every other lane runtime.
+
+    Only the primary runtime's outputs are returned; the replicas exist so each
+    lane holds the same provider-local references under the same bridge keys.
+    """
+    replicas = [
+        _replica_payload(payload, placement)
+        for placement in _replica_lane_placements(payload)
+    ]
+    primary = dict(payload)
+    primary.pop("mapped_lane_placements", None)
+    logger.info(
+        "Running component=%s on its runtime and %d other lane runtime(s) so every "
+        "lane holds its results.",
+        payload.get("component_id"),
+        len(replicas),
+    )
+    results = await asyncio.gather(
+        _execute_client_payload_async(client, primary, kwargs),
+        *(_execute_client_payload_async(client, replica, kwargs) for replica in replicas),
+    )
+    return results[0]
 
 
 async def _execute_client_payload_async(

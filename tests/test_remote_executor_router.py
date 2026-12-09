@@ -255,3 +255,106 @@ def test_router_leaves_unbatched_ssh_payloads_unchanged(
     assert len(provider_client.calls) == 1
     assert "map_item_index" not in provider_client.calls[0][0]
     assert result == ["only-prompt|clip-ref"]
+
+
+def _lane_placement(slot: int) -> dict[str, Any]:
+    """Return one Colab lane placement as queue-time planning stamps it."""
+    return {
+        "execution_provider": "colab",
+        "execution_environment_id": f"colab:default:comfy-colab-default-s{slot}-abc",
+        "execution_worker_index": 0,
+        "colab_session_name": f"comfy-colab-default-s{slot}-abc",
+    }
+
+
+def _run_once_split_payload(**extra: Any) -> dict[str, Any]:
+    """Return the run-once part of a list component spread over two Colab runtimes."""
+    return {
+        "payload_kind": "subgraph",
+        "component_id": "911:908",
+        **_lane_placement(1),
+        "remote_session": {"session_id": "session-1"},
+        "mapped_lane_placements": [_lane_placement(1), _lane_placement(3)],
+        **extra,
+    }
+
+
+class _LaneRecordingClient:
+    """Record each payload's runtime and return a per-runtime marker."""
+
+    def __init__(self) -> None:
+        """Start with no recorded calls."""
+        self.calls: list[dict[str, Any]] = []
+
+    async def execute_payload_async(
+        self,
+        payload: dict[str, Any],
+        kwargs: dict[str, Any],
+    ) -> list[str]:
+        """Return which runtime ran the payload."""
+        del kwargs
+        self.calls.append(dict(payload))
+        return [payload["colab_session_name"]]
+
+
+def _route(
+    remote_executor_router_module: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    payload: dict[str, Any],
+) -> tuple[Any, _LaneRecordingClient]:
+    """Route ``payload`` through the router with a recording provider client."""
+    client = _LaneRecordingClient()
+    router = remote_executor_router_module.RemoteExecutorRouterClient()
+    monkeypatch.setattr(router, "_client_for_payload", lambda _payload: client)
+    monkeypatch.setattr(router, "_record_success", lambda *_args: None)
+    result = asyncio.run(router.execute_payload_async(payload, {}))
+    return result, client
+
+
+def test_run_once_split_part_runs_on_every_lane_runtime(
+    remote_executor_router_module: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Each lane runtime must hold the run-once part's results for its own items.
+
+    Seen live: lane 1 failed with "Remote session bridge record ... was not found"
+    because the run-once part had only run on the first runtime.
+    """
+    result, client = _route(
+        remote_executor_router_module, monkeypatch, _run_once_split_payload()
+    )
+
+    assert list(result) == ["comfy-colab-default-s1-abc"]
+    sessions = sorted(call["colab_session_name"] for call in client.calls)
+    assert sessions == ["comfy-colab-default-s1-abc", "comfy-colab-default-s3-abc"]
+    replica = next(
+        call for call in client.calls
+        if call["colab_session_name"] == "comfy-colab-default-s3-abc"
+    )
+    assert replica["execution_environment_id"].endswith("s3-abc")
+    assert replica["suppress_status_stream"] is True
+    assert replica["capture_remote_outputs"] is False
+    assert all("mapped_lane_placements" not in call for call in client.calls)
+
+
+@pytest.mark.parametrize(
+    "payload_change",
+    [
+        {"clear_remote_session": True},
+        {"remote_session": None},
+        {"mapped_lane_placements": [_lane_placement(1)]},
+    ],
+)
+def test_other_payloads_run_once(
+    remote_executor_router_module: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    payload_change: dict[str, Any],
+) -> None:
+    """The per-item part, session-less payloads and single runtimes are not replicated."""
+    _result, client = _route(
+        remote_executor_router_module,
+        monkeypatch,
+        _run_once_split_payload(**payload_change),
+    )
+
+    assert len(client.calls) == 1
