@@ -371,6 +371,41 @@ def test_failed_allocation_leaves_no_registry_record(
     assert manager.registry.load() == ()
 
 
+def test_refused_allocation_logs_colabs_reason(
+    colab_leases_module: Any,
+    colab_models_module: Any,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A refused `colab new` must log Colab's own diagnostic, not just "already gone"."""
+    cli = _FakeCli()
+    reason = (
+        "Colab CLI `new` failed with exit status 1: [colab] Too many sessions "
+        "for this account"
+    )
+
+    def refuse(name: str, **kwargs: Any) -> None:
+        """Refuse the allocation the way the CLI wrapper reports it."""
+        raise colab_leases_module.ColabCliError(reason)
+
+    cli.create_session = refuse  # type: ignore[method-assign]
+    manager = _lease_manager(colab_leases_module, tmp_path, cli)
+
+    with caplog.at_level("WARNING"), pytest.raises(
+        colab_leases_module.ColabCliError
+    ):
+        manager.allocate(_profile(colab_models_module), 2, FINGERPRINT)
+
+    refusal = [
+        record.getMessage()
+        for record in caplog.records
+        if "Colab refused to allocate" in record.getMessage()
+    ]
+    assert len(refusal) == 1
+    assert "slot=2" in refusal[0]
+    assert "Too many sessions for this account" in refusal[0]
+
+
 def test_idle_runtimes_stop_after_retention_but_busy_ones_do_not(
     colab_leases_module: Any,
     colab_models_module: Any,

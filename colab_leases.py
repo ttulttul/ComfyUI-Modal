@@ -19,6 +19,7 @@ from typing import Any, Callable, Iterator, Mapping
 if __package__:
     from .colab_cli import (
         ColabCli,
+        ColabCliCancelledError,
         ColabCliError,
         ColabSessionListing,
         validate_colab_session_name,
@@ -27,6 +28,7 @@ if __package__:
 else:  # pragma: no cover - direct debugging imports.
     from colab_cli import (
         ColabCli,
+        ColabCliCancelledError,
         ColabCliError,
         ColabSessionListing,
         validate_colab_session_name,
@@ -368,6 +370,18 @@ class ColabLeaseManager:
                     cancellation_check=cancellation_check,
                 )
                 allocated = True
+            except ColabCliCancelledError:
+                logger.info("Colab allocation session=%s was cancelled.", session_name)
+                raise
+            except ColabCliError as exc:
+                logger.warning(
+                    "Colab refused to allocate session=%s gpu=%s slot=%d: %s",
+                    session_name,
+                    profile.gpu_type,
+                    slot,
+                    exc,
+                )
+                raise
             finally:
                 if not allocated:
                     self._abandon_allocation(session_name)
