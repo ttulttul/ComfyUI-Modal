@@ -1284,6 +1284,28 @@ async def _invoke_payload_without_mapping(
     )
 
 
+def _provider_mapped_lane_placements(
+    payload: Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    """Return per-runtime placement overrides when a provider mapped payload has multiple lanes."""
+    raw = payload.get("mapped_lane_placements")
+    if not isinstance(raw, list) or len(raw) <= 1:
+        return []
+    placements = [dict(entry) for entry in raw if isinstance(entry, Mapping) and entry]
+    return placements if len(placements) > 1 else []
+
+
+def _apply_lane_placement(
+    phase_payload: dict[str, Any],
+    lane_placement: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Return a copy of one phase payload routed to a specific provider lane runtime."""
+    routed = dict(phase_payload)
+    routed.pop("mapped_lane_placements", None)
+    routed.update(lane_placement)
+    return routed
+
+
 async def _plan_implicit_mapped_parallelism(
     payload: dict[str, Any],
     total_items: int,
@@ -1291,10 +1313,14 @@ async def _plan_implicit_mapped_parallelism(
 ) -> tuple[int, int]:
     """Return local lane parallelism and prompt warmup target for one implicit fan-out.
 
-    Provider invokers (SSH, Vast) run items sequentially on the single worker that
-    holds the component's remote session, so Modal warmup bookkeeping is skipped.
+    Provider invokers (Colab, Vast, SSH) fan out across the distinct runtimes
+    stamped in ``mapped_lane_placements`` when more than one runtime was
+    acquired, or run sequentially on a single worker otherwise.
     """
     if invoker is not None:
+        lane_placements = _provider_mapped_lane_placements(payload)
+        if len(lane_placements) > 1:
+            return min(len(lane_placements), max(1, total_items)), 0
         return 1, 0
     parallelism, refined_prompt_warmup_target = boost_mapped_component_warmup(
         payload,
@@ -1384,6 +1410,17 @@ async def _invoke_implicitly_mapped_subgraph_async(
     _emit_mapped_progressive_preview_start(hybrid_payload, total_items)
     cleanup_payload = _build_remote_session_cleanup_payload(hybrid_payload)
     execution_mode = configured_execution_mode()
+    lane_placements = (
+        _provider_mapped_lane_placements(payload) if invoker is not None else []
+    )
+    use_provider_lanes = (
+        invoker is not None and len(lane_placements) > 1 and parallelism > 1
+    )
+    use_provider_seeded_lanes = (
+        use_provider_lanes
+        and _payload_remote_session_handle(hybrid_payload) is not None
+        and _mapped_phase_definition(hybrid_payload, "static_phase") is not None
+    )
     use_seeded_remote_lanes = (
         invoker is None
         and execution_mode != "local"
@@ -1429,9 +1466,38 @@ async def _invoke_implicitly_mapped_subgraph_async(
                 )
                 seeded_lane_indices.add(lane_index)
 
+        elif use_provider_seeded_lanes:
+            logger.info(
+                "Seeding %d provider mapped worker lane(s) for component=%s across distinct runtimes.",
+                parallelism,
+                payload.get("component_id"),
+            )
+
+            async def seed_lane(lane_index: int) -> None:
+                """Run the static bridge-producing phase once on one provider lane runtime."""
+                lane_seed_payload = _build_phase_subgraph_payload(
+                    hybrid_payload,
+                    "static_phase",
+                    f"{payload.get('component_id', 'modal-subgraph')}::seed:{lane_index}",
+                    suppress_status_stream=True,
+                )
+                lane_seed_payload.pop("clear_remote_session", None)
+                await invoke_payload(
+                    _apply_lane_placement(
+                        lane_seed_payload, lane_placements[lane_index]
+                    ),
+                    serialize_node_inputs(broadcast_inputs),
+                )
+                seeded_lane_indices.add(lane_index)
+
         elif static_execute_node_ids:
+            static_payload = _build_static_mapped_payload(hybrid_payload)
+            if use_provider_lanes:
+                static_payload = _apply_lane_placement(
+                    static_payload, lane_placements[0]
+                )
             static_response = await invoke_payload(
-                _build_static_mapped_payload(hybrid_payload),
+                static_payload,
                 serialize_node_inputs(broadcast_inputs),
             )
             static_outputs = deserialize_node_outputs(static_response)
@@ -1468,9 +1534,11 @@ async def _invoke_implicitly_mapped_subgraph_async(
             nonlocal completed_items
             try:
                 raise_if_local_interrupted()
-                if use_seeded_remote_lanes:
+                if use_seeded_remote_lanes or use_provider_seeded_lanes:
                     _emit_local_mapped_lane_progress_start(payload, lane_index)
                     await seed_lane(lane_index)
+                elif use_provider_lanes:
+                    _emit_local_mapped_lane_progress_start(payload, lane_index)
                 while True:
                     if stop_dispatch_requested.is_set():
                         return
@@ -1487,6 +1555,10 @@ async def _invoke_implicitly_mapped_subgraph_async(
                             lane_index,
                             item_count=total_items,
                         )
+                        if use_provider_lanes:
+                            item_payload = _apply_lane_placement(
+                                item_payload, lane_placements[lane_index]
+                            )
                         item_inputs = dict(broadcast_inputs)
                         for input_name, items in split_inputs.items():
                             item_inputs[input_name] = items[item_index]
@@ -1617,6 +1689,24 @@ async def _invoke_implicitly_mapped_subgraph_async(
                                     f"{payload.get('component_id', 'modal-subgraph')}::cleanup:{lane_index}"
                                 ),
                             },
+                            serialize_node_inputs({}),
+                        )
+                        for lane_index in sorted(seeded_lane_indices)
+                    )
+                )
+            elif use_provider_seeded_lanes and seeded_lane_indices:
+                await asyncio.gather(
+                    *(
+                        invoke_payload(
+                            _apply_lane_placement(
+                                {
+                                    **cleanup_payload,
+                                    "component_id": (
+                                        f"{payload.get('component_id', 'modal-subgraph')}::cleanup:{lane_index}"
+                                    ),
+                                },
+                                lane_placements[lane_index],
+                            ),
                             serialize_node_inputs({}),
                         )
                         for lane_index in sorted(seeded_lane_indices)

@@ -1230,3 +1230,13 @@ The README screenshot was taken from a throwaway ComfyUI (current upstream check
 - Item payloads are deep copies of the parent, so they kept the queue-time placement (`colab_session_name`, `vast_instance_id`, `ssh_host_config`, `execution_environment_id`…). The cleanup payload and the phase-definition static payload are built from scratch through `_shared_subgraph_payload_fields`, which copied the Modal deployment fields but no provider placement. Modal never needed it; the Colab, Vast and SSH executors route on it.
 - Fix: `_shared_subgraph_payload_fields` now copies the placement keys and every `colab_*` / `vast_*` field.
 - Rule: a payload derived from scratch must carry the parent's provider placement. Tests for derived phases should cover every provider, not only Modal.
+
+## 2026-12-09: Multi-runtime mapped fan-out for Google Colab and Vast.ai
+
+- A 32-item list-mapped component assigned to a Colab L4 pool with `instance_count=4` previously acquired only slot 0 and ran all 32 items serially (`local parallelism=1`) because the provider-neutral planner assigns one `capacity_slot_index` per component, and `_plan_implicit_mapped_parallelism` returned `(1, 0)` whenever a non-Modal `invoker` was given.
+- Fix:
+  - Queue-time planning (`colab_scheduling.py` and `execution_scheduling.py`) expands mapped components assigned to Colab or Vast.ai pools with `instance_count > 1` across up to `min(instance_count, item_count)` (or `instance_count` when the item count is unknown) distinct capacity slots, acquiring them concurrently and preparing assets (models, custom-node bundles, synchronized folders) on every runtime concurrently.
+  - `execution_assignment_runtime.py` stamps a credential-free `mapped_lane_placements` list onto the rewritten component payload.
+  - `remote/mapped_execution.py` reuses the seeded remote-lane design for provider invokers: when `mapped_lane_placements` has more than one runtime, each lane seeds the static phase on its own runtime, pulls items from the shared queue with per-lane placement overrides, reports per-lane progress, and sends per-lane cleanup to every seeded runtime.
+  - `ColabExecutorClient` and `VastExecutorClient` hold lease activity (`begin_activity` / `finish_activity`) per runtime on every invocation so the idle reaper never stops a runtime mid-item.
+  - Each SSH configuration represents a single host, so SSH mapped components remain sequential on that host.

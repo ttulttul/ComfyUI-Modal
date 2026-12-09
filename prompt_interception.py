@@ -7,7 +7,7 @@ import copy
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import logging
 from pathlib import Path
 import threading
@@ -29,6 +29,7 @@ if __package__:
         _configured_provider_metadata,
         _ensure_remote_sync_backend,
         _execution_location_for_assignment,
+        _mapped_lane_placements_for_component,
         _ssh_sync_engine,
         _stamp_execution_assignment,
         _workflow_r2_cache,
@@ -102,6 +103,7 @@ else:  # pragma: no cover - flat import inside the Modal container.
         _configured_provider_metadata,
         _ensure_remote_sync_backend,
         _execution_location_for_assignment,
+        _mapped_lane_placements_for_component,
         _ssh_sync_engine,
         _stamp_execution_assignment,
         _workflow_r2_cache,
@@ -344,6 +346,7 @@ def _prepare_remote_environment_assets(
     environment_status_callback: EnvironmentSetupStatusCallback | None,
     synchronized_folders: Sequence[str] = (),
     comfyui_root: Path | None = None,
+    mapped_lane_environment_ids_by_component: Mapping[str, Sequence[str]] | None = None,
 ) -> dict[str, _EnvironmentAssetPreparationResult]:
     """Prepare distinct remote environments concurrently in a bounded pool."""
     components_by_environment: dict[str, list[RemoteComponentPlan]] = {
@@ -351,9 +354,23 @@ def _prepare_remote_environment_assets(
     }
     providers_by_environment: dict[str, ExecutionProvider] = {}
     for component in components:
-        assignment = assignments_by_component_id[component.representative_node_id]
-        components_by_environment[assignment.environment_id].append(component)
-        providers_by_environment[assignment.environment_id] = assignment.provider
+        component_id = component.representative_node_id
+        assignment = assignments_by_component_id[component_id]
+        lane_environment_ids = (
+            mapped_lane_environment_ids_by_component.get(component_id)
+            if mapped_lane_environment_ids_by_component is not None
+            else None
+        )
+        target_environments = (
+            list(lane_environment_ids)
+            if lane_environment_ids
+            else [assignment.environment_id]
+        )
+        for environment_id in target_environments:
+            if environment_id not in components_by_environment:
+                components_by_environment[environment_id] = []
+            components_by_environment[environment_id].append(component)
+            providers_by_environment[environment_id] = assignment.provider
     locks_by_engine: dict[int, threading.Lock] = {}
     environment_ids = list(components_by_environment)
     if not environment_ids:
@@ -500,6 +517,28 @@ def _remote_sessions_for_components(
     return sessions
 
 
+def _mapped_component_ids_for_planning(state: _PromptRewriteState) -> set[str]:
+    """Return representative node IDs of components that will execute mapped."""
+    mapped_ids: set[str] = set()
+    for component in state.components:
+        if (
+            component.mapped_boundary_input_name
+            or component.mapped_boundary_inputs
+            or component.mapped_node_ids
+        ):
+            mapped_ids.add(component.representative_node_id)
+            continue
+        implicitly_mapped = _implicitly_mapped_boundary_output_sources(
+            component=component,
+            original_prompt=state.prompt,
+            rewritten_prompt=state.rewritten_prompt,
+            nodes_module=state.nodes_module,
+        )
+        if implicitly_mapped:
+            mapped_ids.add(component.representative_node_id)
+    return mapped_ids
+
+
 def _plan_remote_component_execution(
     state: _PromptRewriteState,
     *,
@@ -520,6 +559,7 @@ def _plan_remote_component_execution(
         plan_callback=plan_callback,
         occupied_environment_ids=occupied_environment_ids,
         cancellation_check=cancellation_check,
+        mapped_component_ids=_mapped_component_ids_for_planning(state),
     )
     state.execution_plan = execution_plan
     state.assignments = execution_plan.assignments
@@ -725,12 +765,24 @@ def _build_environment_sync_engines(
     cancellation_check: Callable[[], bool] | None,
 ) -> None:
     """Build one asset synchronization engine per selected environment."""
-    for assignment in state.assignments.values():
-        if assignment.environment_id in state.sync_engines:
-            continue
-        state.sync_engines[assignment.environment_id] = _sync_engine_for_assignment(
-            state, assignment, cancellation_check
-        )
+    lane_map = (
+        state.execution_plan.mapped_lane_environment_ids_by_component
+        if state.execution_plan is not None
+        else {}
+    )
+    for component_id, assignment in state.assignments.items():
+        lane_environment_ids = lane_map.get(component_id) or (assignment.environment_id,)
+        for environment_id in lane_environment_ids:
+            if environment_id in state.sync_engines:
+                continue
+            lane_assignment = (
+                assignment
+                if environment_id == assignment.environment_id
+                else replace(assignment, environment_id=environment_id)
+            )
+            state.sync_engines[environment_id] = _sync_engine_for_assignment(
+                state, lane_assignment, cancellation_check
+            )
 
 
 def _record_environment_preparations(
@@ -812,6 +864,11 @@ def _prepare_rewrite_assets(
             environment_status_callback=environment_status_callback,
             synchronized_folders=_workflow_synchronized_folders(state),
             comfyui_root=state.settings.comfyui_root,
+            mapped_lane_environment_ids_by_component=(
+                state.execution_plan.mapped_lane_environment_ids_by_component
+                if state.execution_plan is not None
+                else None
+            ),
         )
     except R2CacheError as exc:
         raise ModalPromptValidationError(str(exc)) from exc
@@ -910,6 +967,22 @@ def _build_stamped_component_payload(
     _attach_resolved_llm_profiles(
         payload, state.execution_plan.resolved_llm_profiles, state.settings
     )
+    lane_environment_ids = (
+        state.execution_plan.mapped_lane_environment_ids_by_component.get(
+            component_id, ()
+        )
+    )
+    mapped_lane_placements = _mapped_lane_placements_for_component(
+        execution_plan=state.execution_plan,
+        assignment=assignment,
+        lane_environment_ids=lane_environment_ids,
+        ssh_hosts_by_id=state.ssh_hosts,
+        vast_leases_by_environment=state.vast_leases,
+        colab_leases_by_environment=state.colab_leases,
+        custom_nodes_bundles_by_environment=(
+            state.summary.custom_nodes_bundles_by_environment
+        ),
+    )
     _stamp_execution_assignment(
         payload,
         assignment,
@@ -923,6 +996,7 @@ def _build_stamped_component_payload(
             assignment=assignment,
             vast_leases_by_environment=state.vast_leases,
         ),
+        mapped_lane_placements=mapped_lane_placements,
     )
     implicitly_mapped_sources = _implicitly_mapped_boundary_output_sources(
         component=component,
