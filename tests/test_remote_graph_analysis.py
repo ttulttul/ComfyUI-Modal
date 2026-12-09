@@ -463,6 +463,79 @@ def test_non_modal_boundary_with_local_preview_uses_transport(
     assert boundary_output.session_consumer_node_ids == []
     assert boundary_output.local_materializer_node_id is None
 
+@pytest.mark.parametrize("multi_runtime_component", ["1", "2"])
+def test_multi_runtime_mapped_component_never_keeps_provider_local_refs(
+    api_intercept_module: Any,
+    component_planning_module: Any,
+    execution_environments_module: Any,
+    multi_runtime_component: str,
+) -> None:
+    """A component spread over several Colab runtimes must exchange values through ComfyUI.
+
+    Producer and consumer share runtime 0's environment, which normally keeps the
+    value on that runtime. Items running on runtimes 1..N could not read it.
+    """
+    source = api_intercept_module.LinkedOutputRef("1", 0)
+    boundary_output = api_intercept_module.BoundaryOutputSpec(
+        proxy_output_name="remote_output_0",
+        source=source,
+        io_type="IMAGE",
+        is_list=False,
+    )
+    producer = api_intercept_module.RemoteComponentPlan(
+        node_ids=["1"],
+        representative_node_id="1",
+        boundary_inputs=[],
+        boundary_outputs=[boundary_output],
+        execute_node_ids=["1"],
+        contains_output_node=False,
+    )
+    consumer = api_intercept_module.RemoteComponentPlan(
+        node_ids=["2"],
+        representative_node_id="2",
+        boundary_inputs=[
+            api_intercept_module.BoundaryInputSpec(
+                proxy_input_name="remote_input_0",
+                source=source,
+                io_type="IMAGE",
+                targets=[api_intercept_module.InputTarget("2", "image")],
+            )
+        ],
+        boundary_outputs=[],
+        execute_node_ids=["2"],
+        contains_output_node=False,
+    )
+    colab_assignment = execution_environments_module.ExecutionAssignment(
+        "colab:default:comfy-colab-default-s0-abc123",
+        execution_environments_module.ExecutionProvider.COLAB,
+        0.0,
+        0.0,
+    )
+    prompt = {
+        "1": {"class_type": "RemoteImage", "inputs": {}},
+        "2": {"class_type": "RemoteImageConsumer", "inputs": {"image": ["1", 0]}},
+    }
+    nodes_module = SimpleNamespace(
+        NODE_CLASS_MAPPINGS={
+            "RemoteImage": _FakeRemoteImageNode,
+            "RemoteImageConsumer": _FakeRemoteImageConsumerNode,
+        }
+    )
+
+    session_component_ids = (
+        component_planning_module._mark_remote_to_remote_session_boundaries(
+            prompt,
+            [producer, consumer],
+            nodes_module,
+            {"1": colab_assignment, "2": colab_assignment},
+            multi_runtime_component_ids=frozenset({multi_runtime_component}),
+        )
+    )
+
+    assert session_component_ids == set()
+    assert boundary_output.session_output is False
+
+
 def test_transportable_list_boundary_preserves_scheduler_items(
     api_intercept_module: Any,
     component_planning_module: Any,
