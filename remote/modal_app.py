@@ -901,7 +901,7 @@ def _materialize_remote_execution_result(
     materialized_paths = materialize_remote_output_artifacts(
         result,
         output_directory=output_directory,
-        app_name=modal_deployment_app_name(resolved_settings),
+        app_name=resolved_settings.app_name,
     )
     logger.info(
         "Finished downloading %d remote ComfyUI output file(s): %s.",

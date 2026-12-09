@@ -9,9 +9,11 @@ import os
 import re
 import stat
 import struct
+import subprocess
 import tempfile
 import time
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterator, Mapping
 
@@ -29,6 +31,11 @@ _MAX_RESULT_HEADER_BYTES = 16 * 1024 * 1024
 _EPOCH_DIGITS = 9
 _COPY_BUFFER_BYTES = 1024 * 1024
 _UNSAFE_IDENTIFIER_CHARACTERS = re.compile(r"[^A-Za-z0-9_-]+")
+_NVIDIA_SMI_GPU_NAME_QUERY = ("nvidia-smi", "--query-gpu=name", "--format=csv,noheader")
+_NVIDIA_SMI_TIMEOUT_SECONDS = 5.0
+_MAX_GPU_NAME_CHARACTERS = 128
+_MAX_GPU_SLUG_CHARACTERS = 40
+_GPU_VENDOR_WORDS = frozenset({"nvidia", "geforce", "tesla"})
 
 
 class RemoteOutputArtifactError(RuntimeError):
@@ -67,6 +74,7 @@ class RemoteExecutionResult:
     outputs: bytes
     artifacts: tuple[RemoteOutputArtifact, ...] = ()
     completed_epoch: int | None = None
+    gpu_name: str | None = None
 
 
 def _validated_relative_path(relative_path: str) -> Path:
@@ -161,8 +169,13 @@ def capture_execution_result(
     snapshot: RemoteOutputSnapshot,
     *,
     completed_epoch: int | None = None,
+    gpu_name: str | None = None,
 ) -> bytes:
-    """Bundle serialized node outputs with files changed during remote execution."""
+    """Bundle serialized node outputs with files changed during remote execution.
+
+    ``gpu_name`` defaults to the GPU this worker actually runs on, so the local
+    file names name the real machine rather than the configured Modal target.
+    """
     artifacts = collect_output_artifacts(snapshot)
     if not artifacts:
         return bytes(outputs)
@@ -172,8 +185,58 @@ def capture_execution_result(
             outputs=bytes(outputs),
             artifacts=artifacts,
             completed_epoch=resolved_epoch,
+            gpu_name=detected_gpu_name() if gpu_name is None else gpu_name,
         )
     )
+
+
+@lru_cache(maxsize=1)
+def detected_gpu_name() -> str | None:
+    """Return the first GPU's model name from ``nvidia-smi``, or None without one."""
+    try:
+        completed = subprocess.run(
+            _NVIDIA_SMI_GPU_NAME_QUERY,
+            capture_output=True,
+            check=True,
+            text=True,
+            timeout=_NVIDIA_SMI_TIMEOUT_SECONDS,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.warning("Could not detect the worker GPU for output names: %s", exc)
+        return None
+    first_line = next(
+        (line.strip() for line in completed.stdout.splitlines() if line.strip()),
+        "",
+    )
+    if not first_line:
+        logger.warning("nvidia-smi reported no GPU; output names will omit it.")
+        return None
+    logger.info("Remote output files will be labelled with GPU %r.", first_line)
+    return first_line
+
+
+def _validated_gpu_name(gpu_name: object) -> str | None:
+    """Return a header GPU name, or None when absent; reject malformed values."""
+    if gpu_name is None:
+        return None
+    if (
+        not isinstance(gpu_name, str)
+        or not gpu_name.strip()
+        or len(gpu_name) > _MAX_GPU_NAME_CHARACTERS
+    ):
+        raise RemoteOutputArtifactError("Remote output result has an invalid GPU name.")
+    return gpu_name.strip()
+
+
+def gpu_name_slug(gpu_name: str) -> str:
+    """Return a short filename-safe slug such as ``l4`` for ``NVIDIA L4``."""
+    words = re.findall(r"[a-z0-9]+", gpu_name.lower())
+    meaningful = [word for word in words if word not in _GPU_VENDOR_WORDS] or words
+    slug = "-".join(meaningful)
+    if len(slug) <= _MAX_GPU_SLUG_CHARACTERS:
+        return slug or hashlib.sha256(gpu_name.encode("utf-8")).hexdigest()[:8]
+    digest = hashlib.sha256(gpu_name.encode("utf-8")).hexdigest()[:6]
+    return f"{slug[: _MAX_GPU_SLUG_CHARACTERS - len(digest) - 1].rstrip('-')}-{digest}"
 
 
 def _artifact_header(artifact: RemoteOutputArtifact) -> dict[str, Any]:
@@ -199,13 +262,17 @@ def pack_remote_execution_result(result: RemoteExecutionResult) -> bytes:
             "Artifact-bearing remote results require a non-negative completion epoch."
         )
     artifact_headers = [_artifact_header(artifact) for artifact in result.artifacts]
+    header_fields: dict[str, Any] = {
+        "version": _REMOTE_EXECUTION_RESULT_VERSION,
+        "completed_epoch": result.completed_epoch,
+        "outputs_length": len(result.outputs),
+        "artifacts": artifact_headers,
+    }
+    gpu_name = _validated_gpu_name(result.gpu_name)
+    if gpu_name is not None:
+        header_fields["gpu_name"] = gpu_name
     header = json.dumps(
-        {
-            "version": _REMOTE_EXECUTION_RESULT_VERSION,
-            "completed_epoch": result.completed_epoch,
-            "outputs_length": len(result.outputs),
-            "artifacts": artifact_headers,
-        },
+        header_fields,
         separators=(",", ":"),
         sort_keys=True,
     ).encode("utf-8")
@@ -339,6 +406,7 @@ def unpack_remote_execution_result(payload: bytes | bytearray) -> RemoteExecutio
         outputs=outputs,
         artifacts=tuple(artifacts),
         completed_epoch=completed_epoch,
+        gpu_name=_validated_gpu_name(header.get("gpu_name")),
     )
 
 
@@ -441,7 +509,11 @@ def materialize_remote_output_artifacts(
     output_directory: Path,
     app_name: str,
 ) -> tuple[Path, ...]:
-    """Write downloaded artifacts beneath the local ComfyUI output directory."""
+    """Write downloaded artifacts beneath the local ComfyUI output directory.
+
+    Names read ``remote-<install>-gpu-<actual GPU>-<epoch>-<file>``; the GPU part
+    is omitted when the worker could not report one.
+    """
     if not result.artifacts:
         return ()
     if result.completed_epoch is None:
@@ -450,6 +522,8 @@ def materialize_remote_output_artifacts(
         )
     resolved_output_directory = output_directory.expanduser().resolve()
     app_identifier = modal_app_identifier(app_name)
+    if result.gpu_name is not None:
+        app_identifier = f"{app_identifier}-gpu-{gpu_name_slug(result.gpu_name)}"
     prefix = f"remote-{app_identifier}-{_epoch_suffix(result.completed_epoch)}-"
     materialized_paths: list[Path] = []
     for artifact in result.artifacts:

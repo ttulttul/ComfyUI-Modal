@@ -279,6 +279,118 @@ def test_cloud_stream_returns_output_artifact_bundle(
     ]
 
 
+def test_output_names_carry_the_gpu_the_worker_actually_ran_on(
+    output_artifacts_module: Any,
+    tmp_path: Path,
+) -> None:
+    """A Colab L4 result must be named for the L4, not the configured Modal GPU."""
+    result = output_artifacts_module.RemoteExecutionResult(
+        outputs=b"[]",
+        artifacts=(
+            output_artifacts_module.RemoteOutputArtifact(
+                relative_path="moss-1-_00001.avif",
+                payload=b"image",
+            ),
+        ),
+        completed_epoch=1_786_123_456,
+        gpu_name="NVIDIA L4",
+    )
+    unpacked = output_artifacts_module.unpack_remote_execution_result(
+        output_artifacts_module.pack_remote_execution_result(result)
+    )
+
+    paths = output_artifacts_module.materialize_remote_output_artifacts(
+        unpacked,
+        output_directory=tmp_path,
+        app_name="comfy-modal-sync-ez7utL15S7Y",
+    )
+
+    assert unpacked.gpu_name == "NVIDIA L4"
+    assert [path.name for path in paths] == [
+        "remote-ez7utL15S7Y-gpu-l4-786123456-moss-1-_00001.avif"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("gpu_name", "slug"),
+    [
+        ("NVIDIA L4", "l4"),
+        ("NVIDIA A100-SXM4-40GB", "a100-sxm4-40gb"),
+        ("Tesla T4", "t4"),
+        ("NVIDIA GeForce RTX 4090", "rtx-4090"),
+    ],
+)
+def test_gpu_name_slug_drops_vendor_words(
+    output_artifacts_module: Any,
+    gpu_name: str,
+    slug: str,
+) -> None:
+    """Slugs should keep the model and drop vendor and brand words."""
+    assert output_artifacts_module.gpu_name_slug(gpu_name) == slug
+
+
+def test_gpu_name_slug_caps_long_names(output_artifacts_module: Any) -> None:
+    """Very long board names should stay short and distinct."""
+    slug = output_artifacts_module.gpu_name_slug(
+        "NVIDIA RTX PRO 6000 Blackwell Server Edition"
+    )
+
+    assert len(slug) <= 40
+    assert slug.startswith("rtx-pro-6000-blackwell")
+
+
+def test_capture_labels_results_with_the_detected_worker_gpu(
+    output_artifacts_module: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """The worker should stamp the GPU that nvidia-smi reports into the result."""
+    monkeypatch.setattr(output_artifacts_module, "detected_gpu_name", lambda: "NVIDIA L4")
+    snapshot = output_artifacts_module.snapshot_output_directory(tmp_path)
+    (tmp_path / "render.png").write_bytes(b"image")
+
+    packed = output_artifacts_module.capture_execution_result(b"[]", snapshot)
+
+    result = output_artifacts_module.unpack_remote_execution_result(packed)
+    assert result.gpu_name == "NVIDIA L4"
+
+
+def test_gpu_detection_tolerates_a_missing_nvidia_smi(
+    output_artifacts_module: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Without nvidia-smi the worker should omit the GPU rather than fail."""
+
+    def missing(*args: Any, **kwargs: Any) -> Any:
+        """Simulate a host without the NVIDIA tools."""
+        raise FileNotFoundError("nvidia-smi")
+
+    output_artifacts_module.detected_gpu_name.cache_clear()
+    monkeypatch.setattr(output_artifacts_module.subprocess, "run", missing)
+    try:
+        assert output_artifacts_module.detected_gpu_name() is None
+    finally:
+        output_artifacts_module.detected_gpu_name.cache_clear()
+
+
+def test_unpack_rejects_a_malformed_gpu_name(output_artifacts_module: Any) -> None:
+    """A non-string GPU name in the header is a transport error."""
+    result = output_artifacts_module.RemoteExecutionResult(
+        outputs=b"[]",
+        artifacts=(
+            output_artifacts_module.RemoteOutputArtifact(
+                relative_path="render.png",
+                payload=b"image",
+            ),
+        ),
+        completed_epoch=1,
+        gpu_name="x" * 500,
+    )
+
+    with pytest.raises(output_artifacts_module.RemoteOutputArtifactError, match="GPU"):
+        output_artifacts_module.pack_remote_execution_result(result)
+
+
 def test_local_remote_result_materializer_returns_node_outputs(
     remote_modal_app_module: Any,
     output_artifacts_module: Any,
@@ -296,6 +408,7 @@ def test_local_remote_result_materializer_returns_node_outputs(
             ),
         ),
         completed_epoch=1_786_123_456,
+        gpu_name="NVIDIA L4",
     )
     monkeypatch.setattr(
         remote_modal_app_module,
@@ -311,5 +424,5 @@ def test_local_remote_result_materializer_returns_node_outputs(
     assert outputs == b"serialized-outputs"
     assert (
         output_directory
-        / "remote-ez7utL15S7Y-gpu-rtx-pro-6000-786123456-render.mp4"
+        / "remote-ez7utL15S7Y-gpu-l4-786123456-render.mp4"
     ).read_bytes() == b"encoded-video"
