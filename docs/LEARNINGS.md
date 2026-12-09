@@ -1217,3 +1217,9 @@ The README screenshot was taken from a throwaway ComfyUI (current upstream check
 - In a synthetic headless-Chrome page (60 node-like elements under a `scale3d` layer), the old tick loop drew 30 compositor frames in 3 idle seconds. Static decorations drew 1.
 - Fix: in Nodes 2.0 (`LiteGraph.vueNodesMode`), `shouldAnimateModalVisuals()` is false, so the loop never starts. DOM decorations use the palette at a fixed pulse midpoint (`VUE_STATIC_PULSE_ELAPSED`), and each decoration stores a signature of what it shows, so an unchanged node gets no style writes. The border radius is read once per decoration, and nodes are looked up through an id map. Legacy canvas pulses are unchanged.
 - Rule: in Nodes 2.0, change a decoration's DOM only when its state changes, never on a timer. That applies to JS-driven style changes as well as CSS animations.
+
+## 2026-12-08: Output file names named the configured Modal GPU, not the real one
+
+- Downloaded output files were prefixed with the Modal deployment app name, which ends in the *configured* Modal GPU (`-gpu-rtx-pro-6000`). That name is used for every back-end, so a Colab run on an L4 produced `remote-…-gpu-rtx-pro-6000-…avif`.
+- Fix: the worker now reads its first GPU's name with `nvidia-smi` (once per process) and puts it in the result envelope header as `gpu_name`. The controller builds the prefix from the install's base app name plus the slug of that name (`NVIDIA L4` → `l4`; vendor words like NVIDIA, GeForce and Tesla are dropped, and long names are capped with a hash). Envelopes from older workers have no `gpu_name`, so their files leave out the GPU instead of guessing.
+- Rule: label results with facts the worker reports about itself, never with controller-side configuration that may not describe the machine that ran the job.
