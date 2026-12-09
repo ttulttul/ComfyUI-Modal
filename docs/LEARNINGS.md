@@ -1241,3 +1241,9 @@ The README screenshot was taken from a throwaway ComfyUI (current upstream check
   - `ColabExecutorClient` and `VastExecutorClient` hold lease activity (`begin_activity` / `finish_activity`) per runtime on every invocation so the idle reaper never stops a runtime mid-item.
   - Each SSH configuration represents a single host, so SSH mapped components remain sequential on that host.
 - Review catch: same-environment remote edges normally keep a value on the producing runtime as a provider-local reference (`_mark_remote_to_remote_session_boundaries`). A multi-runtime component is planned with runtime 0's environment, so items on runtimes 1..N would receive references they cannot read, and their outputs would be unreachable from a downstream component on runtime 0. Edges into or out of a component spread over several runtimes now always cross through ComfyUI (`multi_runtime_component_ids`).
+
+## 2026-12-09: First 4-runtime Colab request: two slots vanished, reason not logged
+
+- The first real run of #53 asked for four L4 runtimes at once. Slots 2 and 3 were "already gone" about 6 seconds later, and the log never said why: `ColabLeaseManager.allocate` released the half-made session in a `finally` and let the error propagate, but the parallel acquisition only read futures in order, so slot 0's long setup hid the other slots' errors.
+- Logging: `allocate` now logs `Colab refused to allocate session=… gpu=… slot=…: <Colab's diagnostic>` at WARNING (cancellation stays at INFO).
+- Fallback: multi-slot acquisition waits for every slot and separates granted leases from refusals. A list component carries on with the runtimes it got (binding to the first granted one when slot 0 was refused), drops to the single-runtime path when only one was granted, and fails with Colab's reason only when none were. Cancellation still stops everything. Vast.ai acquisition is unchanged.

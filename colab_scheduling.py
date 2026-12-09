@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import replace
 from pathlib import Path
 from typing import Callable, Mapping
@@ -133,7 +133,7 @@ def prepare_selected_colab_capacity(
             "Google Colab capacity was selected without an initialized Colab service."
         )
     ordered_slots = sorted(selected_slots.items())
-    leases_by_slot = _acquire_colab_slots(
+    leases_by_slot, failures_by_slot = _acquire_colab_slots(
         ordered_slots=ordered_slots,
         assignments=assignments,
         configurations_by_id=configurations_by_id,
@@ -142,28 +142,48 @@ def prepare_selected_colab_capacity(
         environment_status_callback=environment_status_callback,
         cancellation_check=cancellation_check,
     )
-    leases_by_environment: dict[str, ColabLeaseRecord] = {}
-    for (configuration_id, slot_index), component_ids in ordered_slots:
-        lease = leases_by_slot[(configuration_id, slot_index)]
-        leases_by_environment[lease.environment_id] = lease
-        primary_component_ids = [
-            component_id
-            for component_id in component_ids
-            if assignments[component_id].capacity_slot_index == slot_index
-        ]
+    for component_id, slots in component_slots.items():
+        acquired_slots = _acquired_component_slots(
+            component_id, slots, leases_by_slot, failures_by_slot
+        )
+        lease = leases_by_slot[acquired_slots[0]]
         _bind_assignments_to_lease(
             assignments,
-            primary_component_ids,
+            [component_id],
             lease,
-            configurations_by_id[configuration_id],
+            configurations_by_id[acquired_slots[0][0]],
         )
-    if mapped_lane_environment_ids is not None:
-        for component_id, slots in component_slots.items():
-            if len(slots) > 1:
-                mapped_lane_environment_ids[component_id] = tuple(
-                    leases_by_slot[slot_key].environment_id for slot_key in slots
-                )
-    return leases_by_environment
+        if mapped_lane_environment_ids is not None and len(acquired_slots) > 1:
+            mapped_lane_environment_ids[component_id] = tuple(
+                leases_by_slot[slot_key].environment_id for slot_key in acquired_slots
+            )
+    return {lease.environment_id: lease for lease in leases_by_slot.values()}
+
+
+def _acquired_component_slots(
+    component_id: str,
+    slots: list[tuple[str, int]],
+    leases_by_slot: Mapping[tuple[str, int], ColabLeaseRecord],
+    failures_by_slot: Mapping[tuple[str, int], ModalPromptValidationError],
+) -> list[tuple[str, int]]:
+    """Return the component's slots that got a runtime, or raise when none did.
+
+    A list component spread over several runtimes carries on with however many
+    Colab granted; it fails only when it got none.
+    """
+    acquired = [slot_key for slot_key in slots if slot_key in leases_by_slot]
+    if not acquired:
+        raise failures_by_slot[slots[0]]
+    if len(acquired) < len(slots):
+        logger.warning(
+            "Continuing mapped Colab component=%s on %d of %d planned runtime(s); "
+            "slot(s) %s could not be allocated.",
+            component_id,
+            len(acquired),
+            len(slots),
+            [slot_key[1] for slot_key in slots if slot_key not in leases_by_slot],
+        )
+    return acquired
 
 
 def _acquire_colab_slots(
@@ -175,8 +195,16 @@ def _acquire_colab_slots(
     status_callback: SetupStatusCallback | None,
     environment_status_callback: EnvironmentSetupStatusCallback | None,
     cancellation_check: Callable[[], bool] | None,
-) -> dict[tuple[str, int], ColabLeaseRecord]:
-    """Acquire every selected Colab slot, concurrently when more than one is needed."""
+) -> tuple[
+    dict[tuple[str, int], ColabLeaseRecord],
+    dict[tuple[str, int], ModalPromptValidationError],
+]:
+    """Acquire every selected Colab slot, concurrently when more than one is needed.
+
+    Returns the leases that were granted and the failure of each slot that was
+    not, so the caller can carry on with a partial set. Cancellation still stops
+    the whole preparation.
+    """
     total_slots = len(ordered_slots)
 
     def acquire_one(
@@ -208,7 +236,7 @@ def _acquire_colab_slots(
 
     if total_slots == 1:
         slot_key, component_ids = ordered_slots[0]
-        return {slot_key: acquire_one(1, slot_key, component_ids)}
+        return {slot_key: acquire_one(1, slot_key, component_ids)}, {}
 
     logger.info(
         "Acquiring %d Google Colab capacity slot(s) concurrently.",
@@ -225,7 +253,31 @@ def _acquire_colab_slots(
                 start=1,
             )
         }
-        return {slot_key: future.result() for slot_key, future in futures.items()}
+        wait(tuple(futures.values()))
+    return _collect_slot_outcomes(futures)
+
+
+def _collect_slot_outcomes(
+    futures: Mapping[tuple[str, int], Future[ColabLeaseRecord]],
+) -> tuple[
+    dict[tuple[str, int], ColabLeaseRecord],
+    dict[tuple[str, int], ModalPromptValidationError],
+]:
+    """Split finished slot acquisitions into granted leases and failures."""
+    leases: dict[tuple[str, int], ColabLeaseRecord] = {}
+    failures: dict[tuple[str, int], ModalPromptValidationError] = {}
+    for slot_key, future in futures.items():
+        exc = future.exception()
+        if isinstance(exc, SyncCancelledError):
+            raise exc
+        if isinstance(exc, ModalPromptValidationError):
+            logger.warning("Colab slot %d was not allocated: %s", slot_key[1], exc)
+            failures[slot_key] = exc
+        elif exc is not None:
+            raise exc
+        else:
+            leases[slot_key] = future.result()
+    return leases, failures
 
 
 def _desired_mapped_slot_count(

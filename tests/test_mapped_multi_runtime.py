@@ -147,6 +147,150 @@ def test_prepare_selected_colab_capacity_acquires_multiple_slots_for_mapped_comp
     assert assignments["comp-mapped"].environment_id == lane_env_ids["comp-mapped"][0]
 
 
+class _PartlyRefusingColabService(_FakeColabService):
+    """Colab service that refuses some slots, or cancels, like a capped account."""
+
+    def __init__(
+        self,
+        colab_leases_module: Any,
+        *,
+        refused_slots: set[int],
+        cancelled_slot: int | None = None,
+    ) -> None:
+        """Record which slots to refuse or cancel."""
+        super().__init__(colab_leases_module)
+        self.refused_slots = refused_slots
+        self.cancelled_slot = cancelled_slot
+        self.cancelled_error: type[Exception] = RuntimeError
+
+    def acquire_sync(self, profile: Any, *, slot: int = 0, **kwargs: Any) -> Any:
+        """Refuse or cancel the configured slots; grant the rest."""
+        if slot == self.cancelled_slot:
+            raise self.cancelled_error("Remote workflow preparation was cancelled.")
+        if slot in self.refused_slots:
+            raise RuntimeError(f"Colab refused slot {slot}: too many sessions")
+        return super().acquire_sync(profile, slot=slot, **kwargs)
+
+
+def _prepare_mapped(
+    extension_package: object,
+    colab_scheduling_module: Any,
+    remote_configurations_module: Any,
+    service: Any,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, tuple[str, ...]]]:
+    """Plan one mapped component on a 4-instance pool against ``service``."""
+    config = _colab_configuration(extension_package, instance_count=4)
+    config_set = remote_configurations_module.RemoteConfigurationSet(
+        configurations=(config,),
+    )
+    assignments = {"comp-mapped": _colab_assignment(extension_package, config)}
+    lane_env_ids: dict[str, tuple[str, ...]] = {}
+    leases = colab_scheduling_module.prepare_selected_colab_capacity(
+        assignments=assignments,
+        configuration_set=config_set,
+        colab_service=service,
+        mapped_component_ids={"comp-mapped"},
+        mapped_lane_environment_ids=lane_env_ids,
+    )
+    return leases, assignments, lane_env_ids
+
+
+def test_mapped_component_carries_on_with_the_runtimes_colab_grants(
+    extension_package: object,
+    colab_leases_module: Any,
+    colab_scheduling_module: Any,
+    remote_configurations_module: Any,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Two refused slots out of four leave a two-runtime fan-out, not a failure."""
+    service = _PartlyRefusingColabService(colab_leases_module, refused_slots={2, 3})
+
+    with caplog.at_level("WARNING"):
+        leases, assignments, lane_env_ids = _prepare_mapped(
+            extension_package, colab_scheduling_module, remote_configurations_module, service
+        )
+
+    assert len(leases) == 2
+    assert len(lane_env_ids["comp-mapped"]) == 2
+    assert assignments["comp-mapped"].environment_id == lane_env_ids["comp-mapped"][0]
+    messages = " ".join(record.getMessage() for record in caplog.records)
+    assert "too many sessions" in messages
+    assert "on 2 of 4 planned runtime(s)" in messages
+
+
+def test_mapped_component_moves_off_a_refused_first_slot(
+    extension_package: object,
+    colab_leases_module: Any,
+    colab_scheduling_module: Any,
+    remote_configurations_module: Any,
+) -> None:
+    """When slot 0 is refused the component binds to the first runtime it did get."""
+    service = _PartlyRefusingColabService(colab_leases_module, refused_slots={0})
+
+    leases, assignments, lane_env_ids = _prepare_mapped(
+        extension_package, colab_scheduling_module, remote_configurations_module, service
+    )
+
+    assert len(leases) == 3
+    assert assignments["comp-mapped"].environment_id == lane_env_ids["comp-mapped"][0]
+    assert assignments["comp-mapped"].environment_id in leases
+
+
+def test_mapped_component_with_a_single_granted_runtime_runs_without_lanes(
+    extension_package: object,
+    colab_leases_module: Any,
+    colab_scheduling_module: Any,
+    remote_configurations_module: Any,
+) -> None:
+    """One granted runtime falls back to the ordinary single-runtime path."""
+    service = _PartlyRefusingColabService(colab_leases_module, refused_slots={1, 2, 3})
+
+    leases, assignments, lane_env_ids = _prepare_mapped(
+        extension_package, colab_scheduling_module, remote_configurations_module, service
+    )
+
+    assert len(leases) == 1
+    assert lane_env_ids == {}
+    assert assignments["comp-mapped"].environment_id in leases
+
+
+def test_mapped_component_fails_when_colab_grants_no_runtime(
+    extension_package: object,
+    colab_leases_module: Any,
+    colab_scheduling_module: Any,
+    remote_configurations_module: Any,
+) -> None:
+    """With every slot refused the prompt still fails with Colab's reason."""
+    service = _PartlyRefusingColabService(colab_leases_module, refused_slots={0, 1, 2, 3})
+    remote_plan_types_module = _mod(extension_package, "remote_plan_types")
+
+    with pytest.raises(
+        remote_plan_types_module.ModalPromptValidationError, match="too many sessions"
+    ):
+        _prepare_mapped(
+            extension_package, colab_scheduling_module, remote_configurations_module, service
+        )
+
+
+def test_cancellation_during_multi_slot_acquisition_stops_preparation(
+    extension_package: object,
+    colab_leases_module: Any,
+    colab_scheduling_module: Any,
+    remote_configurations_module: Any,
+) -> None:
+    """A cancelled slot cancels the prompt instead of being treated as a refusal."""
+    sync_engine_module = _mod(extension_package, "sync_engine")
+    service = _PartlyRefusingColabService(
+        colab_leases_module, refused_slots=set(), cancelled_slot=1
+    )
+    service.cancelled_error = sync_engine_module.SyncCancelledError
+
+    with pytest.raises(sync_engine_module.SyncCancelledError):
+        _prepare_mapped(
+            extension_package, colab_scheduling_module, remote_configurations_module, service
+        )
+
+
 def test_prepare_selected_colab_capacity_caps_slots_by_known_item_count(
     extension_package: object,
     colab_leases_module: Any,
