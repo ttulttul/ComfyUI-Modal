@@ -2745,6 +2745,72 @@ def test_mapped_phase_payloads_preserve_parent_runtime_fingerprint(
         )
 
 
+@pytest.mark.parametrize(
+    "placement",
+    [
+        {
+            "execution_provider": "colab",
+            "execution_environment_id": "colab:default",
+            "execution_worker_index": 0,
+            "colab_session_name": "comfy-colab-default-s0-333188",
+            "colab_gpu_type": "L4",
+            "remote_configuration_id": "colab-l4",
+        },
+        {
+            "execution_provider": "vast",
+            "execution_environment_id": "vast:profile",
+            "vast_instance_id": 12345,
+        },
+        {
+            "execution_provider": "ssh",
+            "execution_environment_id": "ssh:box",
+            "ssh_host_config": {"host": "box", "port": 22},
+        },
+    ],
+)
+def test_derived_phases_keep_the_parent_provider_placement(
+    mapped_execution_module: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    placement: dict[str, Any],
+) -> None:
+    """Static and cleanup phases must reach the same Colab/Vast/SSH machine as the items.
+
+    The session cleanup after a 32-item Colab fan-out lost ``colab_session_name``
+    and failed with "missing a concrete session identity".
+    """
+    phase_definition = {
+        "component_node_ids": ["9"],
+        "subgraph_prompt": {},
+        "boundary_inputs": [],
+        "boundary_outputs": [],
+        "execute_node_ids": ["9"],
+    }
+    parent_payload = {
+        "payload_kind": "mapped_subgraph",
+        "component_id": "1",
+        "static_phase": phase_definition,
+        "mapped_phase": phase_definition,
+        "remote_session": {"session_id": "session-1"},
+        "clear_remote_session": True,
+        **placement,
+    }
+    monkeypatch.setattr(
+        mapped_execution_module,
+        "is_remote_session_handle_payload",
+        lambda remote_session: True,
+    )
+    derived_payloads = [
+        mapped_execution_module._build_phase_subgraph_payload(
+            parent_payload, "static_phase", "1::static"
+        ),
+        mapped_execution_module._build_remote_session_cleanup_payload(parent_payload),
+    ]
+
+    for derived_payload in derived_payloads:
+        for key, value in placement.items():
+            assert derived_payload[key] == value
+
+
 def test_multi_item_bridge_refs_fan_out_next_phase_per_item(
     remote_modal_app_module: Any,
     session_state_module: Any,

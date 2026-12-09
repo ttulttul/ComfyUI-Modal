@@ -152,6 +152,36 @@ def _mapped_phase_definition(
     return None
 
 
+_EXECUTION_PLACEMENT_KEYS = frozenset(
+    {
+        "execution_provider",
+        "execution_environment_id",
+        "execution_worker_index",
+        "execution_location",
+        "execution_history_signature",
+        "remote_configuration_id",
+        "remote_configuration_name",
+        "ssh_host_config",
+    }
+)
+_EXECUTION_PLACEMENT_PREFIXES = ("colab_", "vast_")
+
+
+def _execution_placement_fields(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Return the queue-time provider placement a derived phase must keep.
+
+    Colab, Vast and SSH executors route each payload by these fields (for example
+    ``colab_session_name``), so a phase built from scratch without them cannot
+    find the machine its parent ran on.
+    """
+    return {
+        key: copy.deepcopy(value)
+        for key, value in payload.items()
+        if key in _EXECUTION_PLACEMENT_KEYS
+        or key.startswith(_EXECUTION_PLACEMENT_PREFIXES)
+    }
+
+
 def _shared_subgraph_payload_fields(payload: dict[str, Any]) -> dict[str, Any]:
     """Return the payload fields shared by every explicit mapped phase."""
     shared_fields = {
@@ -165,6 +195,7 @@ def _shared_subgraph_payload_fields(payload: dict[str, Any]) -> dict[str, Any]:
         ),
         "custom_nodes_bundle": payload.get("custom_nodes_bundle"),
         **modal_deployment_payload_fields(payload),
+        **_execution_placement_fields(payload),
     }
     snapshot_profile_key = payload.get("snapshot_profile_key")
     if isinstance(snapshot_profile_key, str) and snapshot_profile_key.strip():
