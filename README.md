@@ -422,6 +422,7 @@ The workflow below uses both. It sends 4 seeds and 3 prompts into a two-stage `K
 
 - **Modal**: `instance_count` caps the number of Modal containers, and `COMFY_MODAL_MAX_INFLIGHT_CALLS` (default `4`) caps the calls dispatched at once.
 - **Google Colab and Vast.ai**: queue-time planning acquires up to `min(instance_count, item_count)` distinct runtimes (or `instance_count` when the item count is not known until execution), prepares assets on all of them concurrently, seeds any static phase on each runtime, and dispatches items across them in parallel.
+- When a Colab or Vast.ai list component runs on more than one runtime, values it exchanges with other remote components pass through ComfyUI instead of staying on one runtime, because the other runtimes could not read them there.
 - **SSH**: each **SSH Configuration** targets a single host, so mapped items run sequentially on that host.
 
 The remaining items wait their turn.

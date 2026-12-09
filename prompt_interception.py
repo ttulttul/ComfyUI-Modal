@@ -581,6 +581,13 @@ def _plan_remote_component_execution(
         state.components,
         state.nodes_module,
         state.assignments,
+        multi_runtime_component_ids=frozenset(
+            component_id
+            for component_id, lane_environment_ids in (
+                execution_plan.mapped_lane_environment_ids_by_component.items()
+            )
+            if len(lane_environment_ids) > 1
+        ),
     )
     state.remote_sessions = _remote_sessions_for_components(
         state, session_component_ids
