@@ -232,12 +232,41 @@ def _execution_events(
     )
 
 
-def serve(socket_path: Path = DEFAULT_WORKER_SOCKET_PATH) -> None:
+def _configure_worker_runtime_stores(storage_root: Path) -> None:
+    """Register disk-backed session bridge storage so restarts retain bridge records."""
+    if __package__:
+        from ..cloud_runtime_context import register_cloud_runtime_stores
+        from ..session_state import FileRemoteSessionBridgeStore
+    else:  # pragma: no cover - remote image imports ``remote`` top-level.
+        from cloud_runtime_context import register_cloud_runtime_stores
+        from session_state import FileRemoteSessionBridgeStore
+
+    bridge_store = FileRemoteSessionBridgeStore(storage_root / "session_bridges")
+    register_cloud_runtime_stores(
+        session_bridge_cache=bridge_store,
+        invocation_records=None,
+        volume=None,
+        snapshot_profiles=None,
+        node_output_cache=None,
+        interrupt_flags=None,
+    )
+    logger.info(
+        "Configured disk-backed SSH worker session bridge store root=%s.",
+        bridge_store.root,
+    )
+
+
+def serve(
+    socket_path: Path = DEFAULT_WORKER_SOCKET_PATH,
+    *,
+    storage_root: Path = DEFAULT_STORAGE_ROOT,
+) -> None:
     """Run the persistent Unix-socket worker until the container stops."""
     try:
         faulthandler.enable(all_threads=True)
     except (OSError, RuntimeError) as exc:
         logger.warning("Unable to enable Python fatal-signal diagnostics: %s", exc)
+    _configure_worker_runtime_stores(storage_root)
     socket_path.parent.mkdir(parents=True, exist_ok=True)
     socket_path.unlink(missing_ok=True)
     server = _ThreadingUnixStreamServer(str(socket_path), _WorkerRequestHandler)
@@ -749,7 +778,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     arguments = _argument_parser().parse_args(argv)
     logging.basicConfig(level=logging.INFO)
     if arguments.command == "serve":
-        serve(arguments.socket)
+        serve(arguments.socket, storage_root=arguments.storage_root)
         return 0
     if arguments.command == "client":
         return relay_client(arguments.socket)
