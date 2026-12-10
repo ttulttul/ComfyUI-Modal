@@ -1,5 +1,9 @@
 # ComfyUI Modal-Sync
 
+## What's New
+
+- **Multi-backend mapped execution**: Workflows using **Modal Map Input** now automatically distribute mapped items across **all compatible remote configurations** connected to your **Remote Execution Configurator** — even across different back-end types at the same time (for example, spreading a batch across two self-hosted **SSH** workstations, a **Google Colab** pool, and **Modal** concurrently). Assets and run-once setup phases are prepared on each participating remote, and every lane pulls items from a shared queue as soon as it is free.
+
 ## Breaking Change: Remote Execution Configurator Required
 
 > [!IMPORTANT]
@@ -21,6 +25,7 @@ The back-end layer is pluggable. Each provider implements only host discovery, p
 
 ## Table of Contents
 
+- [What's New](#whats-new)
 - [Breaking Change: Remote Execution Configurator Required](#breaking-change-remote-execution-configurator-required)
 - [Quick Start (Modal)](#quick-start-modal)
 - [Highlights](#highlights)
