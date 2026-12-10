@@ -1029,8 +1029,19 @@ def _plan_mapped_component_lane_assignments(
         requirements = requirements_by_component.get(component_id)
         if primary is None or requirements is None:
             continue
+        candidate_envs = environments_by_component.get(component_id, ())
+        for env in candidate_envs:
+            reason = scheduler._incompatibility_reason(env, requirements)
+            if reason is not None:
+                logger.info(
+                    "Excluding remote configuration %s (%s) from mapped component=%s: %s.",
+                    env.display_name or env.environment_id,
+                    env.provider.value,
+                    component_id,
+                    reason,
+                )
         compatible = scheduler.compatible_environments(
-            environments_by_component.get(component_id, ()),
+            candidate_envs,
             requirements,
         )
         ordered_entries: list[tuple[EnvironmentSchedulingState, RemoteConfiguration]] = []
