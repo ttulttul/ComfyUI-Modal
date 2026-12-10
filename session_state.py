@@ -427,7 +427,7 @@ _BRIDGE_KEY_PLACEMENT_FIELDS = frozenset(
         "invocation_id",
     }
 )
-_BRIDGE_KEY_PLACEMENT_PREFIXES = ("colab_", "vast_")
+_BRIDGE_KEY_PLACEMENT_PREFIXES = ("colab_", "vast_", "modal_")
 
 
 def _bridge_key_producer_payload(producer_payload: Mapping[str, Any]) -> dict[str, Any]:

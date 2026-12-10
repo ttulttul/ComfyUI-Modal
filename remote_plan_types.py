@@ -199,6 +199,9 @@ class ComponentExecutionPlan:
     mapped_lane_environment_ids_by_component: dict[str, tuple[str, ...]] = field(
         default_factory=dict
     )
+    mapped_lane_assignments_by_component: dict[str, tuple[ExecutionAssignment, ...]] = (
+        field(default_factory=dict)
+    )
     resolved_llm_profiles: dict[str, Any] = field(default_factory=dict)
 
 
