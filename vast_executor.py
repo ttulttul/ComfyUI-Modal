@@ -37,10 +37,10 @@ if __package__:
     )
     from .vast_leases import VastLeaseRecord, VastLeaseRegistry
     from .vast_image_reference import vast_worker_images_compatible
-    from .vast_runtime import VastRuntimeConfiguration, VastRuntimeManager
-    from .vast_ssh import (
-        VastSshError,
-        VastSshRunner,
+    from .ssh import SshError, SshRunner
+    from .vast_runtime import (
+        VastRuntimeConfiguration,
+        VastRuntimeManager,
         vast_connection_from_lease,
     )
 else:  # pragma: no cover - direct debugging imports.
@@ -67,8 +67,12 @@ else:  # pragma: no cover - direct debugging imports.
     )
     from vast_leases import VastLeaseRecord, VastLeaseRegistry
     from vast_image_reference import vast_worker_images_compatible
-    from vast_runtime import VastRuntimeConfiguration, VastRuntimeManager
-    from vast_ssh import VastSshError, VastSshRunner, vast_connection_from_lease
+    from ssh import SshError, SshRunner
+    from vast_runtime import (
+        VastRuntimeConfiguration,
+        VastRuntimeManager,
+        vast_connection_from_lease,
+    )
 
 logger = logging.getLogger(__name__)
 _STAGED_VAST_PROFILES_LOCK = threading.Lock()
@@ -76,7 +80,7 @@ _STAGED_VAST_PROFILE_RESULTS: dict[tuple[int, str], dict[str, Any]] = {}
 _ACTIVE_VAST_STAGERS_LOCK = threading.Lock()
 _ACTIVE_VAST_STAGERS: dict[
     str,
-    tuple[VastSshRunner, str, subprocess.Popen[bytes]],
+    tuple[SshRunner, str, subprocess.Popen[bytes]],
 ] = {}
 
 
@@ -247,7 +251,7 @@ class DirectSshWorkerExecutor:
     def _runtime(
         self,
         payload: Mapping[str, Any],
-    ) -> tuple[Any, VastSshRunner, DirectWorkerRuntime]:
+    ) -> tuple[Any, SshRunner, DirectWorkerRuntime]:
         """Resolve the assigned lease, SSH runner, and worker runtime."""
         raise NotImplementedError
 
@@ -286,7 +290,7 @@ class DirectSshWorkerExecutor:
                 ConnectionResetError,
                 OSError,
                 RemoteProtocolError,
-                VastSshError,
+                SshError,
                 subprocess.SubprocessError,
             ) as exc:
                 transport_error = exc
@@ -314,7 +318,7 @@ class DirectSshWorkerExecutor:
     def _ensure_llm_profiles_staged(
         self,
         lease: Any,
-        runner: VastSshRunner,
+        runner: SshRunner,
         payload: dict[str, Any],
     ) -> None:
         """Resolve and stage LLM profiles on the selected instance storage."""
@@ -349,7 +353,7 @@ class DirectSshWorkerExecutor:
 
     def _run_profile_stager(
         self,
-        runner: VastSshRunner,
+        runner: SshRunner,
         payload: dict[str, Any],
         model_references: list[str],
     ) -> list[dict[str, Any]]:
@@ -413,7 +417,7 @@ class DirectSshWorkerExecutor:
 
     @staticmethod
     def _cancel_remote_stager(
-        runner: VastSshRunner,
+        runner: SshRunner,
         owner_id: str,
         *,
         wait_for_owner_seconds: float = 0.0,
@@ -481,7 +485,7 @@ class DirectSshWorkerExecutor:
 
     def _invoke_stream(
         self,
-        runner: VastSshRunner,
+        runner: SshRunner,
         payload: dict[str, Any],
         inputs_payload: bytes,
     ) -> Iterator[dict[str, Any]]:
@@ -580,7 +584,7 @@ class VastExecutorClient(DirectSshWorkerExecutor):
     user_directory: Path
     settings: ModalSyncSettings | None = None
     identity_file: Path | None = None
-    runner_factory: Callable[[VastLeaseRecord], VastSshRunner] | None = None
+    runner_factory: Callable[[VastLeaseRecord], SshRunner] | None = None
 
     def _execute_with_activity(
         self,
@@ -620,7 +624,7 @@ class VastExecutorClient(DirectSshWorkerExecutor):
     def _runtime(
         self,
         payload: Mapping[str, Any],
-    ) -> tuple[VastLeaseRecord, VastSshRunner, VastRuntimeManager]:
+    ) -> tuple[VastLeaseRecord, SshRunner, VastRuntimeManager]:
         """Resolve one assigned lease and direct runtime manager."""
         instance_id = _payload_instance_id(payload)
         lease = next(
@@ -650,7 +654,7 @@ class VastExecutorClient(DirectSshWorkerExecutor):
         runner = (
             self.runner_factory(lease)
             if self.runner_factory is not None
-            else VastSshRunner(
+            else SshRunner(
                 vast_connection_from_lease(
                     ssh_host=lease.ssh_host,
                     ssh_port=lease.ssh_port,

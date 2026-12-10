@@ -43,7 +43,7 @@ class _FakeRunner:
 
     def __init__(
         self,
-        vast_ssh_module: Any,
+        ssh_module: Any,
         *,
         dependency: str = "",
         source: str = "",
@@ -51,7 +51,7 @@ class _FakeRunner:
         bootstrap_returncode: int = 0,
     ) -> None:
         """Record the runtime's starting state."""
-        self.vast_ssh_module = vast_ssh_module
+        self.ssh_module = ssh_module
         self.dependency = dependency
         self.source = source
         self.worker_fingerprint = worker_fingerprint
@@ -62,7 +62,7 @@ class _FakeRunner:
 
     def _result(self, returncode: int = 0, stdout: str = "") -> Any:
         """Return one SSH command result."""
-        return self.vast_ssh_module.VastSshCommandResult(
+        return self.ssh_module.SshCommandResult(
             stdout=stdout.encode("utf-8"),
             stderr=b"",
             returncode=returncode,
@@ -129,10 +129,10 @@ def _manager(
 
 def test_fresh_runtime_installs_dependencies_sources_and_starts_worker(
     colab_runtime_module: Any,
-    vast_ssh_module: Any,
+    ssh_module: Any,
 ) -> None:
     """A brand-new VM is bootstrapped end to end before the worker answers."""
-    runner = _FakeRunner(vast_ssh_module)
+    runner = _FakeRunner(ssh_module)
     statuses: list[str] = []
 
     info = _manager(colab_runtime_module, runner, statuses).ensure_worker()
@@ -147,10 +147,10 @@ def test_fresh_runtime_installs_dependencies_sources_and_starts_worker(
 
 def test_current_worker_needs_only_one_probe(
     colab_runtime_module: Any,
-    vast_ssh_module: Any,
+    ssh_module: Any,
 ) -> None:
     """A reused runtime with matching sources skips every setup step."""
-    runner = _FakeRunner(vast_ssh_module, worker_fingerprint=FINGERPRINT)
+    runner = _FakeRunner(ssh_module, worker_fingerprint=FINGERPRINT)
 
     _manager(colab_runtime_module, runner).ensure_worker()
 
@@ -159,10 +159,10 @@ def test_current_worker_needs_only_one_probe(
 
 def test_stale_worker_gets_new_sources_and_a_restart(
     colab_runtime_module: Any,
-    vast_ssh_module: Any,
+    ssh_module: Any,
 ) -> None:
     """Changed worker sources are re-uploaded without reinstalling dependencies."""
-    runner = _FakeRunner(vast_ssh_module, worker_fingerprint="0" * 64)
+    runner = _FakeRunner(ssh_module, worker_fingerprint="0" * 64)
     manager = _manager(colab_runtime_module, runner)
     runner.dependency = manager.configuration.dependency_fingerprint()
     runner.source = "0" * 64
@@ -176,10 +176,10 @@ def test_stale_worker_gets_new_sources_and_a_restart(
 
 def test_bootstrap_failure_reports_output_tail(
     colab_runtime_module: Any,
-    vast_ssh_module: Any,
+    ssh_module: Any,
 ) -> None:
     """A failed dependency install explains itself with the script's output."""
-    runner = _FakeRunner(vast_ssh_module, bootstrap_returncode=1)
+    runner = _FakeRunner(ssh_module, bootstrap_returncode=1)
 
     with pytest.raises(colab_runtime_module.ColabRuntimeError, match="resolution failed"):
         _manager(colab_runtime_module, runner).ensure_worker()
@@ -868,7 +868,7 @@ def test_cancelled_bootstrap_releases_a_new_runtime_but_keeps_a_warm_one(
     def ensure_worker(_manager: Any) -> dict[str, Any]:
         """Prepare normally, or fail the way a cancelled SSH command does."""
         if cancelled["value"]:
-            raise colab_service_module.VastSshCancelledError("cancelled")
+            raise colab_service_module.SshCancelledError("cancelled")
         return {}
 
     monkeypatch.setattr(colab_service_module.ColabRuntimeManager, "ensure_worker", ensure_worker)
@@ -890,7 +890,7 @@ def test_cancelled_bootstrap_releases_a_new_runtime_but_keeps_a_warm_one(
 
 def test_cancellation_kills_the_bootstrap_shell(
     colab_runtime_module: Any,
-    vast_ssh_module: Any,
+    ssh_module: Any,
 ) -> None:
     """The dependency install stops as soon as the prompt is cancelled."""
 
@@ -910,7 +910,7 @@ def test_cancellation_kills_the_bootstrap_shell(
     threading.Timer(0.3, cancel.event.set).start()
     started = time.monotonic()
 
-    with pytest.raises(vast_ssh_module.VastSshCancelledError):
+    with pytest.raises(ssh_module.SshCancelledError):
         colab_runtime_module._run_streamed_script(
             _SleepingRunner(),  # type: ignore[arg-type]
             "echo hi",
@@ -933,7 +933,7 @@ def test_asset_upload_holds_the_runtime_busy_against_the_reaper(
     """A long model upload must not let the idle reaper stop the runtime it fills."""
     monkeypatch.setattr(
         colab_service_module,
-        "VastSshVolumeBackend",
+        "SshVolumeBackend",
         lambda *_args, **_kwargs: object(),
     )
     cli = _FakeCli()

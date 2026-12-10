@@ -17,15 +17,15 @@ if __package__:
         DirectSshWorkerExecutor,
         DirectWorkerInvocationError,
     )
-    from .vast_ssh import VastSshRunner
+    from .ssh import SshRunner
 else:  # pragma: no cover - direct debugging imports.
     from colab_cli import ColabCli
     from colab_leases import ColabLeaseManager, ColabLeaseRecord, ColabLeaseRegistry
     from colab_runtime import ColabRuntimeConfiguration, ColabRuntimeManager
     from colab_ssh import colab_ssh_runner
     from settings import ModalSyncSettings
+    from ssh import SshRunner
     from vast_executor import DirectSshWorkerExecutor, DirectWorkerInvocationError
-    from vast_ssh import VastSshRunner
 
 logger = logging.getLogger(__name__)
 
@@ -49,7 +49,7 @@ class ColabExecutorClient(DirectSshWorkerExecutor):
     user_directory: Path
     settings: ModalSyncSettings | None = None
     identity_file: Path | None = None
-    runner_factory: Callable[[ColabLeaseRecord], VastSshRunner] | None = None
+    runner_factory: Callable[[ColabLeaseRecord], SshRunner] | None = None
 
     def _execute_with_activity(
         self,
@@ -85,7 +85,7 @@ class ColabExecutorClient(DirectSshWorkerExecutor):
     def _runtime(
         self,
         payload: Mapping[str, Any],
-    ) -> tuple[ColabLeaseRecord, VastSshRunner, ColabRuntimeManager]:
+    ) -> tuple[ColabLeaseRecord, SshRunner, ColabRuntimeManager]:
         """Resolve the assigned runtime, its SSH runner, and worker manager."""
         session_name = payload_session_name(payload)
         lease = self.registry.get(session_name)
