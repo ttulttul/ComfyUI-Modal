@@ -31,3 +31,11 @@ dular, readable manner.
 - Use pytest and create a harness so the user can just type "uv pytest".
 - Always run the full test suite before every commit. Never commit if the test suite fails to pass.
 
+## Local ComfyUI deployment & privacy
+- Assume ComfyUI lives in `../ComfyUI` and that a log file of the running execution exists in `../ComfyUI/comfyui.log`.
+- Restart ComfyUI using a script such as `../ComfyUI/run_comfyui.sh` (which may support a `--background` option). If that script does not exist, inspect the environment for any running ComfyUI process to see how it was launched and restart it the same way.
+- Assume that when a change is made to this project, the user likely wants it deployed to the local production ComfyUI environment—typically by copying the changed files to `../ComfyUI/custom_nodes/ComfyUI-Modal`. Always back up the target custom node folder before modifying it so you can roll back quickly.
+- After the user accepts your changes and they have been deployed to production, assume the user wants you to restart ComfyUI and watch `../ComfyUI/comfyui.log` to verify the change worked.
+- **Privacy / NDA protection:** Do not directly inspect the contents of text inputs or image outputs; treat that material as proprietary and redact it before inspecting workflows and logs so it never enters the LLM context. Verify what you need using local shell commands and tools that do not copy workflow material into your context (ComfyUI is often used by video and image studios under strict NDAs, including likenesses of unreleased film and video content).
+
+
