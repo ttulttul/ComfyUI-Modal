@@ -347,6 +347,10 @@ def _prepare_remote_environment_assets(
     synchronized_folders: Sequence[str] = (),
     comfyui_root: Path | None = None,
     mapped_lane_environment_ids_by_component: Mapping[str, Sequence[str]] | None = None,
+    mapped_lane_assignments_by_component: Mapping[
+        str, Sequence[ExecutionAssignment]
+    ]
+    | None = None,
 ) -> dict[str, _EnvironmentAssetPreparationResult]:
     """Prepare distinct remote environments concurrently in a bounded pool."""
     components_by_environment: dict[str, list[RemoteComponentPlan]] = {
@@ -356,6 +360,23 @@ def _prepare_remote_environment_assets(
     for component in components:
         component_id = component.representative_node_id
         assignment = assignments_by_component_id[component_id]
+        lane_assignments = (
+            mapped_lane_assignments_by_component.get(component_id)
+            if mapped_lane_assignments_by_component is not None
+            else None
+        )
+        if lane_assignments:
+            seen_environments: set[str] = set()
+            for lane_assignment in lane_assignments:
+                environment_id = lane_assignment.environment_id
+                if environment_id in seen_environments:
+                    continue
+                seen_environments.add(environment_id)
+                if environment_id not in components_by_environment:
+                    components_by_environment[environment_id] = []
+                components_by_environment[environment_id].append(component)
+                providers_by_environment[environment_id] = lane_assignment.provider
+            continue
         lane_environment_ids = (
             mapped_lane_environment_ids_by_component.get(component_id)
             if mapped_lane_environment_ids_by_component is not None
@@ -565,7 +586,10 @@ def _plan_remote_component_execution(
     state.assignments = execution_plan.assignments
     if execution_plan.configuration_set is not None:
         state.summary.remote_configurations = list(execution_plan.safe_configurations)
-    for assignment in state.assignments.values():
+    all_assignments = list(state.assignments.values())
+    for lane_assignments in execution_plan.mapped_lane_assignments_by_component.values():
+        all_assignments.extend(lane_assignments)
+    for assignment in all_assignments:
         execution_location = _execution_location_for_assignment(
             assignment,
             execution_plan.ssh_hosts_by_id,
@@ -576,18 +600,25 @@ def _plan_remote_component_execution(
             state.summary.execution_locations_by_environment[
                 assignment.environment_id
             ] = execution_location
+    multi_runtime_component_ids = frozenset(
+        component_id
+        for component_id, lane_environment_ids in (
+            execution_plan.mapped_lane_environment_ids_by_component.items()
+        )
+        if len(lane_environment_ids) > 1
+    ) | frozenset(
+        component_id
+        for component_id, lane_assignments in (
+            execution_plan.mapped_lane_assignments_by_component.items()
+        )
+        if len(lane_assignments) > 1
+    )
     session_component_ids = _mark_remote_to_remote_session_boundaries(
         state.rewritten_prompt,
         state.components,
         state.nodes_module,
         state.assignments,
-        multi_runtime_component_ids=frozenset(
-            component_id
-            for component_id, lane_environment_ids in (
-                execution_plan.mapped_lane_environment_ids_by_component.items()
-            )
-            if len(lane_environment_ids) > 1
-        ),
+        multi_runtime_component_ids=multi_runtime_component_ids,
     )
     state.remote_sessions = _remote_sessions_for_components(
         state, session_component_ids
@@ -772,12 +803,28 @@ def _build_environment_sync_engines(
     cancellation_check: Callable[[], bool] | None,
 ) -> None:
     """Build one asset synchronization engine per selected environment."""
+    lane_assignment_map = (
+        state.execution_plan.mapped_lane_assignments_by_component
+        if state.execution_plan is not None
+        else {}
+    )
     lane_map = (
         state.execution_plan.mapped_lane_environment_ids_by_component
         if state.execution_plan is not None
         else {}
     )
     for component_id, assignment in state.assignments.items():
+        lane_assignments = lane_assignment_map.get(component_id)
+        if lane_assignments:
+            for lane_assignment in lane_assignments:
+                if lane_assignment.environment_id in state.sync_engines:
+                    continue
+                state.sync_engines[lane_assignment.environment_id] = (
+                    _sync_engine_for_assignment(
+                        state, lane_assignment, cancellation_check
+                    )
+                )
+            continue
         lane_environment_ids = lane_map.get(component_id) or (assignment.environment_id,)
         for environment_id in lane_environment_ids:
             if environment_id in state.sync_engines:
@@ -876,6 +923,11 @@ def _prepare_rewrite_assets(
                 if state.execution_plan is not None
                 else None
             ),
+            mapped_lane_assignments_by_component=(
+                state.execution_plan.mapped_lane_assignments_by_component
+                if state.execution_plan is not None
+                else None
+            ),
         )
     except R2CacheError as exc:
         raise ModalPromptValidationError(str(exc)) from exc
@@ -884,16 +936,32 @@ def _prepare_rewrite_assets(
 
 def _resolve_modal_volume_reload(state: _PromptRewriteState) -> None:
     """Compute request-wide Modal volume reload state after asset preparation."""
+    lane_assignments_by_component = (
+        state.execution_plan.mapped_lane_assignments_by_component
+        if state.execution_plan is not None
+        else {}
+    )
     modal_environment_ids = {
         assignment.environment_id
         for assignment in state.assignments.values()
         if assignment.provider is ExecutionProvider.MODAL
+    } | {
+        lane.environment_id
+        for lanes in lane_assignments_by_component.values()
+        for lane in lanes
+        if lane.provider is ExecutionProvider.MODAL
     }
     modal_component_ids = {
         component.representative_node_id
         for component in state.components
         if state.assignments[component.representative_node_id].provider
         is ExecutionProvider.MODAL
+        or any(
+            lane.provider is ExecutionProvider.MODAL
+            for lane in lane_assignments_by_component.get(
+                component.representative_node_id, ()
+            )
+        )
     }
     requires_reload = any(
         asset.uploaded
@@ -979,6 +1047,11 @@ def _build_stamped_component_payload(
             component_id, ()
         )
     )
+    lane_assignments = (
+        state.execution_plan.mapped_lane_assignments_by_component.get(
+            component_id, ()
+        )
+    )
     mapped_lane_placements = _mapped_lane_placements_for_component(
         execution_plan=state.execution_plan,
         assignment=assignment,
@@ -989,6 +1062,7 @@ def _build_stamped_component_payload(
         custom_nodes_bundles_by_environment=(
             state.summary.custom_nodes_bundles_by_environment
         ),
+        lane_assignments=lane_assignments,
     )
     _stamp_execution_assignment(
         payload,

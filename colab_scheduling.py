@@ -113,6 +113,8 @@ def prepare_selected_colab_capacity(
     mapped_component_ids: set[str] | frozenset[str] = frozenset(),
     mapped_item_counts: Mapping[str, int] | None = None,
     mapped_lane_environment_ids: dict[str, tuple[str, ...]] | None = None,
+    planned_lane_assignments: Mapping[str, list[ExecutionAssignment]] | None = None,
+    acquired_leases_by_slot: dict[tuple[str, int], ColabLeaseRecord] | None = None,
 ) -> dict[str, ColabLeaseRecord]:
     """Acquire only the Colab slots chosen by the provider-neutral plan."""
     configurations_by_id = {
@@ -125,6 +127,7 @@ def prepare_selected_colab_capacity(
         configurations_by_id=configurations_by_id,
         mapped_component_ids=mapped_component_ids,
         mapped_item_counts=mapped_item_counts,
+        planned_lane_assignments=planned_lane_assignments,
     )
     if not selected_slots:
         return {}
@@ -142,7 +145,11 @@ def prepare_selected_colab_capacity(
         environment_status_callback=environment_status_callback,
         cancellation_check=cancellation_check,
     )
+    if acquired_leases_by_slot is not None:
+        acquired_leases_by_slot.update(leases_by_slot)
     for component_id, slots in component_slots.items():
+        if assignments[component_id].provider is not ExecutionProvider.COLAB:
+            continue
         acquired_slots = _acquired_component_slots(
             component_id, slots, leases_by_slot, failures_by_slot
         )
@@ -301,11 +308,29 @@ def _selected_colab_slots(
     configurations_by_id: Mapping[str, ColabRemoteConfiguration] | None = None,
     mapped_component_ids: set[str] | frozenset[str] = frozenset(),
     mapped_item_counts: Mapping[str, int] | None = None,
+    planned_lane_assignments: Mapping[str, list[ExecutionAssignment]] | None = None,
 ) -> tuple[dict[tuple[str, int], list[str]], dict[str, list[tuple[str, int]]]]:
     """Group planned Colab components by configuration and capacity slot."""
     selected: dict[tuple[str, int], list[str]] = defaultdict(list)
     component_slots: dict[str, list[tuple[str, int]]] = {}
     for component_id, assignment in assignments.items():
+        if planned_lane_assignments and component_id in planned_lane_assignments:
+            colab_lanes = [
+                lane
+                for lane in planned_lane_assignments[component_id]
+                if lane.provider is ExecutionProvider.COLAB
+                and lane.configuration_id is not None
+            ]
+            if colab_lanes:
+                slots_for_component = [
+                    (lane.configuration_id, lane.capacity_slot_index)
+                    for lane in colab_lanes
+                    if lane.configuration_id is not None
+                ]
+                component_slots[component_id] = slots_for_component
+                for slot_key in slots_for_component:
+                    selected[slot_key].append(component_id)
+            continue
         if assignment.provider is not ExecutionProvider.COLAB:
             continue
         if assignment.configuration_id is None:

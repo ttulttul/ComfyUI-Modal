@@ -1295,6 +1295,28 @@ def _provider_mapped_lane_placements(
     return placements if len(placements) > 1 else []
 
 
+_MODAL_PLACEMENT_KEYS = frozenset(
+    {
+        "modal_gpu",
+        "modal_max_containers",
+        "modal_scaledown_window_seconds",
+        "modal_min_containers",
+        "modal_buffer_containers",
+    }
+)
+
+
+def _strip_provider_placement_fields(payload: dict[str, Any]) -> None:
+    """Remove provider-specific placement keys before routing to another lane."""
+    for key in list(payload):
+        if (
+            key in _EXECUTION_PLACEMENT_KEYS
+            or key in _MODAL_PLACEMENT_KEYS
+            or key.startswith(_EXECUTION_PLACEMENT_PREFIXES)
+        ):
+            payload.pop(key, None)
+
+
 def _apply_lane_placement(
     phase_payload: dict[str, Any],
     lane_placement: Mapping[str, Any],
@@ -1302,6 +1324,7 @@ def _apply_lane_placement(
     """Return a copy of one phase payload routed to a specific provider lane runtime."""
     routed = dict(phase_payload)
     routed.pop("mapped_lane_placements", None)
+    _strip_provider_placement_fields(routed)
     routed.update(lane_placement)
     return routed
 
