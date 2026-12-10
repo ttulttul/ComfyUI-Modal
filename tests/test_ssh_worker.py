@@ -326,3 +326,32 @@ def test_configure_worker_runtime_stores_registers_disk_bridge_store(
         assert restarted_store.get_record("RSB_worker_restart_test") == record
     finally:
         cloud_runtime_context_module.clear_cloud_runtime_stores()
+
+
+def test_top_level_worker_configure_runtime_stores(tmp_path: Path) -> None:
+    """Top-level ``remote.ssh_worker`` import must configure stores without ImportError."""
+    repo_root = Path(__file__).resolve().parents[1]
+    environment = dict(os.environ)
+    environment["PYTHONPATH"] = str(repo_root)
+
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "from pathlib import Path; "
+                "import remote.ssh_worker as w; "
+                "import cloud_runtime_context as ctx; "
+                f"w._configure_worker_runtime_stores(Path({str(tmp_path)!r})); "
+                "assert ctx.session_bridge_store() is not None"
+            ),
+        ],
+        cwd=repo_root,
+        env=environment,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=True,
+        text=True,
+        timeout=15,
+    )
+    assert completed.returncode == 0

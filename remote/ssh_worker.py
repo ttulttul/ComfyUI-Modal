@@ -234,10 +234,10 @@ def _execution_events(
 
 def _configure_worker_runtime_stores(storage_root: Path) -> None:
     """Register disk-backed session bridge storage so restarts retain bridge records."""
-    if __package__:
+    try:
         from ..cloud_runtime_context import register_cloud_runtime_stores
         from ..session_state import FileRemoteSessionBridgeStore
-    else:  # pragma: no cover - remote image imports ``remote`` top-level.
+    except ImportError:  # pragma: no cover - remote image imports ``remote`` top-level.
         from cloud_runtime_context import register_cloud_runtime_stores
         from session_state import FileRemoteSessionBridgeStore
 
