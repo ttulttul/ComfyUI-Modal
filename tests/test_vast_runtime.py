@@ -196,7 +196,7 @@ def test_runtime_manager_selects_proxy_when_direct_ssh_fails(
         def run(self, argv: Any, **kwargs: Any) -> FakeResult:
             """Reject every direct SSH attempt."""
             del argv, kwargs
-            raise vast_runtime_module.VastSshError("Connection refused")
+            raise vast_runtime_module.SshError("Connection refused")
 
     fingerprint = "a" * 64
     proxy_runner = FakeRunner(
@@ -272,7 +272,7 @@ def test_runtime_manager_logs_changed_ssh_readiness_diagnostics(
         def run(self, argv: Any, **kwargs: Any) -> FakeResult:
             """Simulate Vast closing SSH during key exchange."""
             del argv, kwargs
-            raise vast_runtime_module.VastSshError(
+            raise vast_runtime_module.SshError(
                 "kex_exchange_identification: Connection closed by remote host"
             )
 
@@ -334,7 +334,7 @@ def test_runtime_manager_uses_exponential_ssh_readiness_backoff(
             del argv, kwargs
             if self.failures_remaining > 0:
                 self.failures_remaining -= 1
-                raise vast_runtime_module.VastSshError("Connection refused")
+                raise vast_runtime_module.SshError("Connection refused")
             return FakeResult(
                 {
                     "runtime_fingerprint": "a" * 64,

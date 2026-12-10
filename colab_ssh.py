@@ -13,10 +13,10 @@ from typing import Sequence
 
 if __package__:
     from .colab_cli import ColabCli, validate_colab_session_name
-    from .vast_ssh import VastSshConnection, VastSshError, VastSshRunner
+    from .ssh import SshConnection, SshError, SshRunner
 else:  # pragma: no cover - direct debugging imports.
     from colab_cli import ColabCli, validate_colab_session_name
-    from vast_ssh import VastSshConnection, VastSshError, VastSshRunner
+    from ssh import SshConnection, SshError, SshRunner
 
 logger = logging.getLogger(__name__)
 
@@ -37,7 +37,7 @@ def colab_control_directory() -> Path:
     directory = base / f"comfy-colab-ssh-{os.getuid()}"
     directory.mkdir(mode=0o700, exist_ok=True)
     if directory.stat().st_uid != os.getuid():
-        raise VastSshError(
+        raise SshError(
             f"Refusing to use Colab SSH control directory {directory} owned by "
             "another user."
         )
@@ -59,7 +59,7 @@ def wrap_remote_command(remote_argv: Sequence[str]) -> str:
 
 
 @dataclass
-class ColabSshRunner(VastSshRunner):
+class ColabSshRunner(SshRunner):
     """Run argv-safe commands on one Colab runtime over a multiplexed bridge.
 
     Colab limits concurrent SSH sessions per runtime, so every command shares
@@ -136,7 +136,7 @@ def colab_ssh_runner(
 ) -> ColabSshRunner:
     """Build one runner for a named Colab session with a dedicated trust store."""
     return ColabSshRunner(
-        connection=VastSshConnection(
+        connection=SshConnection(
             host=f"colab-{validate_colab_session_name(session_name)}",
             port=_COLAB_SSH_PORT,
             known_hosts_path=(

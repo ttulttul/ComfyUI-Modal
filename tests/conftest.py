@@ -298,9 +298,9 @@ def vast_leases_module(extension_package: object) -> object:
 
 
 @pytest.fixture(scope="session")
-def vast_ssh_module(extension_package: object) -> object:
-    """Return direct Vast SSH and storage adapters."""
-    return importlib.import_module(f"{PACKAGE_NAME}.vast_ssh")
+def ssh_module(extension_package: object) -> object:
+    """Return direct SSH command and storage adapters."""
+    return importlib.import_module(f"{PACKAGE_NAME}.ssh")
 
 
 @pytest.fixture(scope="session")

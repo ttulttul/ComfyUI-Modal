@@ -9,21 +9,21 @@ import os
 import shlex
 import time
 from dataclasses import dataclass
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Mapping
 
 if __package__:
     from .remote.vast_watchdog import VastWatchdogSnapshot
+    from .ssh import SshConnection, SshError, SshRunner, SshVolumeBackend
     from .vast_leases import VastLeaseRecord
     from .vast_image_reference import require_immutable_vast_image
     from .vast_models import VastInstanceLaunchSpec, VastResourceProfile
-    from .vast_ssh import VastSshError, VastSshRunner, VastSshVolumeBackend
 else:  # pragma: no cover - direct debugging imports.
     from remote.vast_watchdog import VastWatchdogSnapshot
+    from ssh import SshConnection, SshError, SshRunner, SshVolumeBackend
     from vast_leases import VastLeaseRecord
     from vast_image_reference import require_immutable_vast_image
     from vast_models import VastInstanceLaunchSpec, VastResourceProfile
-    from vast_ssh import VastSshError, VastSshRunner, VastSshVolumeBackend
 
 logger = logging.getLogger(__name__)
 
@@ -36,7 +36,7 @@ DEFAULT_VAST_WATCHDOG_STATE_PATH = PurePosixPath(
 )
 
 
-class VastRuntimeFingerprintDriftError(VastSshError):
+class VastRuntimeFingerprintDriftError(SshError):
     """Report that a published Vast worker does not match the local runtime."""
 
     def __init__(
@@ -195,9 +195,9 @@ class VastRuntimeConfiguration:
 class VastRuntimeManager:
     """Ensure the direct worker process matches the selected runtime image."""
 
-    runner: VastSshRunner
+    runner: SshRunner
     configuration: VastRuntimeConfiguration
-    fallback_runner: VastSshRunner | None = None
+    fallback_runner: SshRunner | None = None
     fallback_selected: Callable[[], None] | None = None
     instance_validator: Callable[[], None] | None = None
     status_callback: Callable[[str], None] | None = None
@@ -220,7 +220,7 @@ class VastRuntimeManager:
                 self.instance_validator()
             try:
                 info = self.runtime_info()
-            except VastSshError as exc:
+            except SshError as exc:
                 last_error = str(exc)
                 ssh_error = last_error
             except ValueError as exc:
@@ -243,7 +243,7 @@ class VastRuntimeManager:
                     return info
                 try:
                     self._start_supervisor()
-                except VastSshError as exc:
+                except SshError as exc:
                     last_error = str(exc)
                     ssh_error = last_error
                 else:
@@ -278,14 +278,14 @@ class VastRuntimeManager:
         """Return validated JSON from the direct worker image."""
         try:
             return self._runtime_info(self.runner)
-        except VastSshError as primary_error:
+        except SshError as primary_error:
             fallback_runner = self.fallback_runner
             if fallback_runner is None:
                 raise
             try:
                 payload = self._runtime_info(fallback_runner)
-            except VastSshError as fallback_error:
-                raise VastSshError(
+            except SshError as fallback_error:
+                raise SshError(
                     "Vast direct and proxy SSH endpoints are both unavailable. "
                     f"Direct: {primary_error} Proxy: {fallback_error}"
                 ) from fallback_error
@@ -307,7 +307,7 @@ class VastRuntimeManager:
             self.status_callback(message)
 
     @staticmethod
-    def _runtime_info(runner: VastSshRunner) -> dict[str, Any]:
+    def _runtime_info(runner: SshRunner) -> dict[str, Any]:
         """Return validated runtime metadata through one exact SSH endpoint."""
         result = runner.run(
             ("python", "-m", "remote.ssh_worker", "runtime-info"),
@@ -348,7 +348,7 @@ class VastRuntimeManager:
             active_invocations=lease.active_invocations,
             updated_at_epoch=self.clock(),
         )
-        backend = VastSshVolumeBackend(
+        backend = SshVolumeBackend(
             self.runner,
             storage_root=self.configuration.remote_storage_root,
         )
@@ -372,6 +372,28 @@ class VastRuntimeManager:
         )
 
 
+def vast_connection_from_lease(
+    *,
+    ssh_host: str | None,
+    ssh_port: int | None,
+    user_directory: Path,
+    identity_file: Path | None = None,
+) -> SshConnection:
+    """Build one direct SSH connection from a ready Vast lease's public fields."""
+    if not ssh_host or ssh_port is None:
+        raise SshError("Vast lease does not expose an SSH endpoint.")
+    return SshConnection(
+        host=ssh_host,
+        port=ssh_port,
+        known_hosts_path=(
+            user_directory.expanduser().resolve()
+            / "comfyui-modal"
+            / "vast-known-hosts"
+        ),
+        identity_file=(identity_file.expanduser().resolve() if identity_file else None),
+    )
+
+
 __all__ = [
     "DEFAULT_VAST_REMOTE_COMFYUI_ROOT",
     "DEFAULT_VAST_REMOTE_REPO_ROOT",
@@ -381,4 +403,5 @@ __all__ = [
     "VastRuntimeConfiguration",
     "VastRuntimeFingerprintDriftError",
     "VastRuntimeManager",
+    "vast_connection_from_lease",
 ]

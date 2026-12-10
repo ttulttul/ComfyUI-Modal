@@ -42,16 +42,12 @@ if __package__:
         vast_profile_fingerprint,
     )
     from .vast_models import VastInstance, VastOffer, VastResourceProfile
+    from .ssh import SshError, SshRunner, SshVolumeBackend
     from .vast_runtime import (
         VAST_IMAGE_ENV,
         VastRuntimeConfiguration,
         VastRuntimeFingerprintDriftError,
         VastRuntimeManager,
-    )
-    from .vast_ssh import (
-        VastSshError,
-        VastSshRunner,
-        VastSshVolumeBackend,
         vast_connection_from_lease,
     )
 else:  # pragma: no cover - direct debugging imports.
@@ -83,16 +79,12 @@ else:  # pragma: no cover - direct debugging imports.
         vast_profile_fingerprint,
     )
     from vast_models import VastInstance, VastOffer, VastResourceProfile
+    from ssh import SshError, SshRunner, SshVolumeBackend
     from vast_runtime import (
         VAST_IMAGE_ENV,
         VastRuntimeConfiguration,
         VastRuntimeFingerprintDriftError,
         VastRuntimeManager,
-    )
-    from vast_ssh import (
-        VastSshError,
-        VastSshRunner,
-        VastSshVolumeBackend,
         vast_connection_from_lease,
     )
 
@@ -602,7 +594,7 @@ class VastService:
                         "Vast.ai instance disappeared; requesting a replacement"
                     )
                 continue
-            except (TimeoutError, VastSshError, ValueError) as exc:
+            except (TimeoutError, SshError, ValueError) as exc:
                 cleanup_completed = await self._discard_failed_runtime_lease(
                     lease,
                     str(exc),
@@ -822,7 +814,7 @@ class VastService:
             remote_storage_root=str(self.runtime_configuration.remote_storage_root),
         )
         return ModalAssetSyncEngine(
-            volume=VastSshVolumeBackend(
+            volume=SshVolumeBackend(
                 runner,
                 storage_root=self.runtime_configuration.remote_storage_root,
             ),
@@ -845,9 +837,9 @@ class VastService:
             identity_file=self.identity_file,
         )
 
-    def _runner(self, lease: VastLeaseRecord) -> VastSshRunner:
+    def _runner(self, lease: VastLeaseRecord) -> SshRunner:
         """Return an SSH runner for the lease's selected endpoint."""
-        return VastSshRunner(
+        return SshRunner(
             vast_connection_from_lease(
                 ssh_host=lease.ssh_host,
                 ssh_port=lease.ssh_port,
@@ -856,7 +848,7 @@ class VastService:
             )
         )
 
-    def _proxy_runner(self, lease: VastLeaseRecord) -> VastSshRunner | None:
+    def _proxy_runner(self, lease: VastLeaseRecord) -> SshRunner | None:
         """Return the distinct Vast proxy endpoint available after direct failure."""
         if (
             lease.ssh_proxy_host is None
@@ -867,7 +859,7 @@ class VastService:
             )
         ):
             return None
-        return VastSshRunner(
+        return SshRunner(
             vast_connection_from_lease(
                 ssh_host=lease.ssh_proxy_host,
                 ssh_port=lease.ssh_proxy_port,
@@ -942,7 +934,7 @@ class VastService:
         except (
             TimeoutError,
             VastInstanceNotFoundError,
-            VastSshError,
+            SshError,
             ValueError,
         ) as exc:
             logger.error(

@@ -1,4 +1,4 @@
-"""Direct SSH command and filesystem storage adapters for Vast containers."""
+"""Direct SSH command and filesystem storage adapters for remote runtimes."""
 
 from __future__ import annotations
 
@@ -36,12 +36,12 @@ else:  # pragma: no cover - direct debugging imports.
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_VAST_SSH_CONNECT_TIMEOUT_SECONDS = 15
-DEFAULT_VAST_SSH_COMMAND_TIMEOUT_SECONDS = 120.0
-DEFAULT_VAST_SSH_RETRY_ATTEMPTS = 4
-DEFAULT_VAST_SSH_RETRY_BASE_DELAY_SECONDS = 0.5
-DEFAULT_VAST_SSH_RETRY_MAX_DELAY_SECONDS = 4.0
-DEFAULT_VAST_STORAGE_ROOT = PurePosixPath("/storage")
+DEFAULT_SSH_CONNECT_TIMEOUT_SECONDS = 15
+DEFAULT_SSH_COMMAND_TIMEOUT_SECONDS = 120.0
+DEFAULT_SSH_RETRY_ATTEMPTS = 4
+DEFAULT_SSH_RETRY_BASE_DELAY_SECONDS = 0.5
+DEFAULT_SSH_RETRY_MAX_DELAY_SECONDS = 4.0
+DEFAULT_SSH_STORAGE_ROOT = PurePosixPath("/storage")
 _TRANSIENT_SSH_TRANSPORT_DIAGNOSTICS = (
     "connection closed by",
     "connection reset by",
@@ -88,17 +88,17 @@ except (OSError, ValueError):
 """
 
 
-class VastSshError(RuntimeError):
-    """Raised when a direct Vast SSH or filesystem operation fails."""
+class SshError(RuntimeError):
+    """Raised when a direct SSH or filesystem operation fails."""
 
 
-class VastSshCancelledError(VastSshError):
+class SshCancelledError(SshError):
     """Raised when the caller cancels an active direct SSH command."""
 
 
 @dataclass(frozen=True)
-class VastSshConnection:
-    """Describe one Vast instance SSH endpoint without private credentials."""
+class SshConnection:
+    """Describe one remote SSH endpoint without private credentials."""
 
     host: str
     port: int
@@ -111,19 +111,19 @@ class VastSshConnection:
         if not self.host.strip() or any(
             character in self.host for character in ("\x00", "\n", "\r")
         ):
-            raise ValueError("Vast SSH host must be a non-empty single-line value.")
+            raise ValueError("SSH host must be a non-empty single-line value.")
         if self.host.startswith("-"):
-            raise ValueError("Vast SSH host must not begin with an option prefix.")
+            raise ValueError("SSH host must not begin with an option prefix.")
         if isinstance(self.port, bool) or not (1 <= self.port <= 65535):
-            raise ValueError("Vast SSH port must be between 1 and 65535.")
+            raise ValueError("SSH port must be between 1 and 65535.")
         if not self.user.strip() or not all(
             character.isalnum() or character in "_.-" for character in self.user
         ):
-            raise ValueError("Vast SSH user contains unsafe characters.")
+            raise ValueError("SSH user contains unsafe characters.")
         if not self.known_hosts_path.is_absolute():
-            raise ValueError("Vast known_hosts_path must be absolute.")
+            raise ValueError("SSH known_hosts_path must be absolute.")
         if self.identity_file is not None and not self.identity_file.is_absolute():
-            raise ValueError("Vast SSH identity_file must be absolute when configured.")
+            raise ValueError("SSH identity_file must be absolute when configured.")
 
     @property
     def target(self) -> str:
@@ -132,7 +132,7 @@ class VastSshConnection:
 
 
 @dataclass(frozen=True)
-class VastSshCommandResult:
+class SshCommandResult:
     """Capture a completed direct SSH command."""
 
     stdout: bytes
@@ -150,7 +150,7 @@ class VastSshCommandResult:
         return self.stderr.decode("utf-8", errors="replace")
 
 
-def _is_transient_ssh_transport_failure(result: VastSshCommandResult) -> bool:
+def _is_transient_ssh_transport_failure(result: SshCommandResult) -> bool:
     """Return whether OpenSSH reports a retryable connection-level failure."""
     if result.returncode != 255:
         return False
@@ -166,23 +166,23 @@ def _resolved_input_file(
 ) -> Path | None:
     """Validate mutually exclusive SSH input sources and resolve a file source."""
     if input_payload is not None and input_file is not None:
-        raise ValueError("Vast SSH input_payload and input_file are mutually exclusive.")
+        raise ValueError("SSH input_payload and input_file are mutually exclusive.")
     resolved = input_file.expanduser().resolve() if input_file is not None else None
     if resolved is not None and not resolved.is_file():
-        raise FileNotFoundError(f"Vast SSH input file not found: {resolved}")
+        raise FileNotFoundError(f"SSH input file not found: {resolved}")
     return resolved
 
 
 @dataclass
-class VastSshRunner:
-    """Run argv-safe commands inside one Vast instance container."""
+class SshRunner:
+    """Run argv-safe commands inside one remote runtime over SSH."""
 
-    connection: VastSshConnection
-    connect_timeout_seconds: int = DEFAULT_VAST_SSH_CONNECT_TIMEOUT_SECONDS
-    command_timeout_seconds: float = DEFAULT_VAST_SSH_COMMAND_TIMEOUT_SECONDS
-    retry_attempts: int = DEFAULT_VAST_SSH_RETRY_ATTEMPTS
-    retry_base_delay_seconds: float = DEFAULT_VAST_SSH_RETRY_BASE_DELAY_SECONDS
-    retry_max_delay_seconds: float = DEFAULT_VAST_SSH_RETRY_MAX_DELAY_SECONDS
+    connection: SshConnection
+    connect_timeout_seconds: int = DEFAULT_SSH_CONNECT_TIMEOUT_SECONDS
+    command_timeout_seconds: float = DEFAULT_SSH_COMMAND_TIMEOUT_SECONDS
+    retry_attempts: int = DEFAULT_SSH_RETRY_ATTEMPTS
+    retry_base_delay_seconds: float = DEFAULT_SSH_RETRY_BASE_DELAY_SECONDS
+    retry_max_delay_seconds: float = DEFAULT_SSH_RETRY_MAX_DELAY_SECONDS
     ssh_binary: str = "ssh"
     sleep: Callable[[float], None] = field(default=time.sleep, repr=False)
     random_unit: Callable[[], float] = field(default=random.random, repr=False)
@@ -190,21 +190,21 @@ class VastSshRunner:
     def __post_init__(self) -> None:
         """Create the dedicated trust store without weakening global SSH policy."""
         if self.connect_timeout_seconds <= 0 or self.command_timeout_seconds <= 0:
-            raise ValueError("Vast SSH timeouts must be positive.")
+            raise ValueError("SSH timeouts must be positive.")
         if isinstance(self.retry_attempts, bool) or self.retry_attempts <= 0:
-            raise ValueError("Vast SSH retry attempts must be positive.")
+            raise ValueError("SSH retry attempts must be positive.")
         if (
             self.retry_base_delay_seconds <= 0
             or self.retry_max_delay_seconds < self.retry_base_delay_seconds
         ):
-            raise ValueError("Vast SSH retry delays must be positive and ordered.")
+            raise ValueError("SSH retry delays must be positive and ordered.")
         try:
             self.connection.known_hosts_path.parent.mkdir(parents=True, exist_ok=True)
             self.connection.known_hosts_path.touch(mode=0o600, exist_ok=True)
             os.chmod(self.connection.known_hosts_path, 0o600)
         except OSError as exc:
-            raise VastSshError(
-                f"Unable to initialize Vast SSH trust store at "
+            raise SshError(
+                f"Unable to initialize SSH trust store at "
                 f"{self.connection.known_hosts_path}."
             ) from exc
 
@@ -245,7 +245,7 @@ class VastSshRunner:
         check: bool = True,
         cancellation_check: Callable[[], bool] | None = None,
         transport_attempts: int | None = None,
-    ) -> VastSshCommandResult:
+    ) -> SshCommandResult:
         """Execute one command with bounded transient transport retries."""
         resolved_input_file = _resolved_input_file(input_payload, input_file)
         resolved_transport_attempts = (
@@ -258,7 +258,7 @@ class VastSshRunner:
             or not isinstance(resolved_transport_attempts, int)
             or resolved_transport_attempts <= 0
         ):
-            raise ValueError("Vast SSH transport attempts must be a positive integer.")
+            raise ValueError("SSH transport attempts must be a positive integer.")
         started_at = time.monotonic()
         for attempt in range(1, resolved_transport_attempts + 1):
             result = self._run_attempt(
@@ -281,7 +281,7 @@ class VastSshRunner:
                     )
                 delay_seconds = self._retry_delay_seconds(attempt)
                 logger.warning(
-                    "Retrying transient Vast SSH transport failure host=%s "
+                    "Retrying transient SSH transport failure host=%s "
                     "command=%s attempt=%d/%d delay_seconds=%.2f diagnostic=%s",
                     self.connection.host,
                     remote_argv[0],
@@ -292,10 +292,10 @@ class VastSshRunner:
                 )
                 self.sleep(delay_seconds)
                 if cancellation_check is not None and cancellation_check():
-                    raise VastSshCancelledError("Vast SSH command was cancelled.")
+                    raise SshCancelledError("SSH command was cancelled.")
                 continue
             logger.debug(
-                "Finished Vast SSH command host=%s command=%s returncode=%d "
+                "Finished SSH command host=%s command=%s returncode=%d "
                 "attempts=%d elapsed_seconds=%.3f.",
                 self.connection.host,
                 remote_argv[0],
@@ -306,7 +306,7 @@ class VastSshRunner:
             if check and result.returncode != 0:
                 raise self._command_error(remote_argv, result)
             return result
-        raise RuntimeError("Vast SSH retry loop ended without a result.")
+        raise RuntimeError("SSH retry loop ended without a result.")
 
     def _run_attempt(
         self,
@@ -316,7 +316,7 @@ class VastSshRunner:
         input_file: Path | None,
         timeout_seconds: float | None,
         cancellation_check: Callable[[], bool] | None,
-    ) -> VastSshCommandResult:
+    ) -> SshCommandResult:
         """Execute one OpenSSH subprocess attempt, reopening streamed input files."""
         try:
             if input_file is None:
@@ -337,15 +337,15 @@ class VastSshRunner:
                         cancellation_check=cancellation_check,
                     )
         except FileNotFoundError as exc:
-            raise VastSshError(
+            raise SshError(
                 f"The SSH client {self.ssh_binary!r} is not installed."
             ) from exc
         except subprocess.TimeoutExpired as exc:
-            raise VastSshError(
-                f"SSH command to Vast instance {self.connection.host!r} timed out "
+            raise SshError(
+                f"SSH command to {self.connection.host!r} timed out "
                 f"after {exc.timeout} seconds."
             ) from exc
-        return VastSshCommandResult(
+        return SshCommandResult(
             stdout=completed.stdout,
             stderr=completed.stderr,
             returncode=completed.returncode,
@@ -363,14 +363,14 @@ class VastSshRunner:
     @staticmethod
     def _command_error(
         remote_argv: Sequence[str],
-        result: VastSshCommandResult,
+        result: SshCommandResult,
         *,
         suffix: str = "",
-    ) -> VastSshError:
+    ) -> SshError:
         """Build one bounded, actionable SSH command failure."""
         detail = result.stderr_text.strip() or result.stdout_text.strip()
-        return VastSshError(
-            f"Vast SSH command {remote_argv[0]!r} failed with exit status "
+        return SshError(
+            f"SSH command {remote_argv[0]!r} failed with exit status "
             f"{result.returncode}{suffix}: {detail or 'no diagnostic output'}"
         )
 
@@ -426,7 +426,7 @@ class VastSshRunner:
     ) -> subprocess.CompletedProcess[bytes]:
         """Run OpenSSH while promptly terminating it when cancellation is requested."""
         if cancellation_check():
-            raise VastSshCancelledError("Vast SSH command was cancelled.")
+            raise SshCancelledError("SSH command was cancelled.")
         process = subprocess.Popen(
             self.command(remote_argv),
             stdin=input_handle if input_handle is not None else subprocess.PIPE,
@@ -443,7 +443,7 @@ class VastSshRunner:
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait()
-                raise VastSshCancelledError("Vast SSH command was cancelled.")
+                raise SshCancelledError("SSH command was cancelled.")
             remaining = timeout_seconds - (time.monotonic() - started_at)
             if remaining <= 0:
                 process.kill()
@@ -478,19 +478,19 @@ class VastSshRunner:
                 stderr=subprocess.PIPE,
             )
         except FileNotFoundError as exc:
-            raise VastSshError(
+            raise SshError(
                 f"The SSH client {self.ssh_binary!r} is not installed."
             ) from exc
 
 
 @dataclass
-class VastSshVolumeBackend:
-    """Store content-addressed files directly on a Vast instance filesystem."""
+class SshVolumeBackend:
+    """Store content-addressed files directly on a remote host filesystem."""
 
     remote_volume_epoch_scoped = True
 
-    runner: VastSshRunner
-    storage_root: PurePosixPath = DEFAULT_VAST_STORAGE_ROOT
+    runner: SshRunner
+    storage_root: PurePosixPath = DEFAULT_SSH_STORAGE_ROOT
     _exists_cache: dict[str, bool] = field(default_factory=dict)
     _materializer_path: PurePosixPath | None = field(init=False, default=None)
     _r2_materializer_path: PurePosixPath | None = field(init=False, default=None)
@@ -503,7 +503,7 @@ class VastSshVolumeBackend:
     def __post_init__(self) -> None:
         """Require an absolute non-root storage location."""
         if not self.storage_root.is_absolute() or self.storage_root == PurePosixPath("/"):
-            raise ValueError("Vast storage_root must be an absolute non-root path.")
+            raise ValueError("SSH storage_root must be an absolute non-root path.")
         self.runner.run(("mkdir", "-p", str(self.storage_root)))
 
     def exists(self, remote_path: str) -> bool:
@@ -567,8 +567,8 @@ class VastSshVolumeBackend:
                 timeout_seconds=max(60.0, size_bytes / (4 * 1024 * 1024)),
                 cancellation_check=cancellation_check,
             )
-        except VastSshCancelledError as exc:
-            raise InterruptedError("Vast file upload was cancelled.") from exc
+        except SshCancelledError as exc:
+            raise InterruptedError("SSH file upload was cancelled.") from exc
         self._exists_cache[normalized] = True
 
     def put_bytes(self, payload: bytes, remote_path: str) -> None:
@@ -593,7 +593,7 @@ class VastSshVolumeBackend:
         *,
         token: str | None,
     ) -> bool:
-        """Ask the Vast worker to fetch and verify one immutable Hugging Face file."""
+        """Ask the remote worker to fetch and verify one immutable Hugging Face file."""
         return self.materialize_huggingface_file_cancellable(
             source,
             remote_path,
@@ -631,11 +631,11 @@ class VastSshVolumeBackend:
                 timeout_seconds=timeout_seconds,
                 cancellation_check=cancellation_check,
             )
-        except VastSshCancelledError as exc:
-            raise InterruptedError("Vast Hugging Face download was cancelled.") from exc
-        except VastSshError as exc:
+        except SshCancelledError as exc:
+            raise InterruptedError("SSH Hugging Face download was cancelled.") from exc
+        except SshError as exc:
             logger.warning(
-                "Vast Hugging Face materialization failed for %s; falling back to SSH upload: %s",
+                "SSH Hugging Face materialization failed for %s; falling back to SSH upload: %s",
                 source.display_reference,
                 exc,
             )
@@ -650,7 +650,7 @@ class VastSshVolumeBackend:
         *,
         cancellation_check: Callable[[], bool] | None = None,
     ) -> None:
-        """Download and verify one signed R2 object directly on the Vast host."""
+        """Download and verify one signed R2 object directly on the remote host."""
         normalized = _validated_storage_path(remote_path)
         active_cancellation_check = cancellation_check or (lambda: False)
         try:
@@ -664,8 +664,8 @@ class VastSshVolumeBackend:
                 size_bytes=request.size_bytes,
                 cancellation_check=active_cancellation_check,
             )
-        except VastSshCancelledError as exc:
-            raise InterruptedError("Vast R2 download was cancelled.") from exc
+        except SshCancelledError as exc:
+            raise InterruptedError("SSH R2 download was cancelled.") from exc
         self._exists_cache[normalized] = True
 
     def preflight_r2_access(
@@ -674,7 +674,7 @@ class VastSshVolumeBackend:
         *,
         cancellation_check: Callable[[], bool] | None = None,
     ) -> None:
-        """Test one read-only signed R2 request directly on the Vast host."""
+        """Test one read-only signed R2 request directly on the remote host."""
         active_cancellation_check = cancellation_check or (lambda: False)
         try:
             self._run_r2_materializer(
@@ -685,15 +685,15 @@ class VastSshVolumeBackend:
                 size_bytes=0,
                 cancellation_check=active_cancellation_check,
             )
-        except VastSshCancelledError as exc:
-            raise InterruptedError("Vast R2 preflight was cancelled.") from exc
+        except SshCancelledError as exc:
+            raise InterruptedError("SSH R2 preflight was cancelled.") from exc
 
     def upload_r2_file(
         self,
         plan: R2UploadPlan,
         remote_path: str,
     ) -> R2UploadResult:
-        """Upload one Vast-host file through a controller-issued R2 plan."""
+        """Upload one remote-host file through a controller-issued R2 plan."""
         return self.upload_r2_file_cancellable(
             plan,
             remote_path,
@@ -707,7 +707,7 @@ class VastSshVolumeBackend:
         *,
         cancellation_check: Callable[[], bool],
     ) -> R2UploadResult:
-        """Upload one Vast-host file while yielding to foreground workflows."""
+        """Upload one remote-host file while yielding to foreground workflows."""
         normalized = _validated_storage_path(remote_path)
         try:
             result = self._run_r2_materializer(
@@ -720,8 +720,8 @@ class VastSshVolumeBackend:
                 size_bytes=plan.size_bytes,
                 cancellation_check=cancellation_check,
             )
-        except VastSshCancelledError as exc:
-            raise InterruptedError("Vast R2 upload was cancelled.") from exc
+        except SshCancelledError as exc:
+            raise InterruptedError("SSH R2 upload was cancelled.") from exc
         return R2UploadResult.from_dict(result)
 
     def _run_r2_materializer(
@@ -744,9 +744,9 @@ class VastSshVolumeBackend:
         try:
             payload = json.loads(result.stdout_text)
         except json.JSONDecodeError as exc:
-            raise VastSshError("Vast R2 materializer returned invalid JSON.") from exc
+            raise SshError("SSH R2 materializer returned invalid JSON.") from exc
         if not isinstance(payload, Mapping):
-            raise VastSshError("Vast R2 materializer returned a non-object result.")
+            raise SshError("SSH R2 materializer returned a non-object result.")
         return payload
 
     def _ensure_materializer_bundle(
@@ -850,47 +850,24 @@ def _r2_materializer_bundle() -> bytes:
     return output.getvalue()
 
 
-def vast_connection_from_lease(
-    *,
-    ssh_host: str | None,
-    ssh_port: int | None,
-    user_directory: Path,
-    identity_file: Path | None = None,
-) -> VastSshConnection:
-    """Build one direct connection from a ready lease's safe public fields."""
-    if not ssh_host or ssh_port is None:
-        raise VastSshError("Vast lease does not expose an SSH endpoint.")
-    return VastSshConnection(
-        host=ssh_host,
-        port=ssh_port,
-        known_hosts_path=(
-            user_directory.expanduser().resolve()
-            / "comfyui-modal"
-            / "vast-known-hosts"
-        ),
-        identity_file=(identity_file.expanduser().resolve() if identity_file else None),
-    )
-
-
 def _validated_storage_path(remote_path: str) -> str:
-    """Return one traversal-safe path relative to Vast storage."""
+    """Return one traversal-safe path relative to remote SSH storage."""
     path = PurePosixPath(str(remote_path).lstrip("/"))
     if (
         not path.parts
         or any(part in {"", ".", ".."} for part in path.parts)
         or "\x00" in str(path)
     ):
-        raise ValueError(f"Unsafe Vast storage path {remote_path!r}.")
+        raise ValueError(f"Unsafe SSH storage path {remote_path!r}.")
     return path.as_posix()
 
 
 __all__ = [
-    "DEFAULT_VAST_STORAGE_ROOT",
-    "VastSshCommandResult",
-    "VastSshCancelledError",
-    "VastSshConnection",
-    "VastSshError",
-    "VastSshRunner",
-    "VastSshVolumeBackend",
-    "vast_connection_from_lease",
+    "DEFAULT_SSH_STORAGE_ROOT",
+    "SshCommandResult",
+    "SshCancelledError",
+    "SshConnection",
+    "SshError",
+    "SshRunner",
+    "SshVolumeBackend",
 ]

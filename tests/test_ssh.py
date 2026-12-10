@@ -1,4 +1,4 @@
-"""Tests for direct Vast SSH command and storage adapters."""
+"""Tests for direct SSH command and storage adapters."""
 
 from __future__ import annotations
 
@@ -42,7 +42,7 @@ class FakeRunner:
             }
         )
         if arguments[:2] == ("test", "-f"):
-            return self.module.VastSshCommandResult(
+            return self.module.SshCommandResult(
                 stdout=b"",
                 stderr=b"",
                 returncode=0 if arguments[2] in self.existing else 1,
@@ -64,27 +64,27 @@ class FakeRunner:
                     else b'{"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}'
                 )
             )
-            return self.module.VastSshCommandResult(
+            return self.module.SshCommandResult(
                 stdout=stdout,
                 stderr=b"",
                 returncode=0,
             )
-        return self.module.VastSshCommandResult(stdout=b"", stderr=b"", returncode=0)
+        return self.module.SshCommandResult(stdout=b"", stderr=b"", returncode=0)
 
 
 def test_command_uses_dedicated_accept_new_trust_store(
     tmp_path: Path,
-    vast_ssh_module: Any,
+    ssh_module: Any,
 ) -> None:
     """Dynamic Vast hosts should not weaken or pollute global known_hosts state."""
-    connection = vast_ssh_module.VastSshConnection(
+    connection = ssh_module.SshConnection(
         host="ssh.example.invalid",
         port=22345,
         user="root",
         known_hosts_path=(tmp_path / "vast-known-hosts").resolve(),
         identity_file=(tmp_path / "identity").resolve(),
     )
-    runner = vast_ssh_module.VastSshRunner(connection)
+    runner = ssh_module.SshRunner(connection)
 
     command = runner.command(("python", "-c", "print('safe')"))
 
@@ -99,11 +99,11 @@ def test_command_uses_dedicated_accept_new_trust_store(
 
 def test_connection_rejects_option_injection(
     tmp_path: Path,
-    vast_ssh_module: Any,
+    ssh_module: Any,
 ) -> None:
     """A marketplace-provided hostname cannot become an OpenSSH option."""
     with pytest.raises(ValueError, match="option prefix"):
-        vast_ssh_module.VastSshConnection(
+        ssh_module.SshConnection(
             host="-oProxyCommand=bad",
             port=22,
             known_hosts_path=(tmp_path / "known-hosts").resolve(),
@@ -112,16 +112,16 @@ def test_connection_rejects_option_injection(
 
 def test_runner_passes_file_handle_to_openssh_stdin(
     tmp_path: Path,
-    vast_ssh_module: Any,
+    ssh_module: Any,
     monkeypatch: Any,
 ) -> None:
     """The concrete runner must use subprocess stdin rather than a bytes input buffer."""
-    connection = vast_ssh_module.VastSshConnection(
+    connection = ssh_module.SshConnection(
         host="ssh.example.invalid",
         port=22,
         known_hosts_path=(tmp_path / "known-hosts").resolve(),
     )
-    runner = vast_ssh_module.VastSshRunner(connection)
+    runner = ssh_module.SshRunner(connection)
     asset_path = tmp_path / "large-model.safetensors"
     asset_path.write_bytes(b"chunked-input")
     observed: dict[str, object] = {}
@@ -132,14 +132,14 @@ def test_runner_passes_file_handle_to_openssh_stdin(
         assert "input" not in kwargs
         input_handle = kwargs["stdin"]
         observed["payload"] = input_handle.read()
-        return vast_ssh_module.subprocess.CompletedProcess(
+        return ssh_module.subprocess.CompletedProcess(
             args=command,
             returncode=0,
             stdout=b"",
             stderr=b"",
         )
 
-    monkeypatch.setattr(vast_ssh_module.subprocess, "run", fake_run)
+    monkeypatch.setattr(ssh_module.subprocess, "run", fake_run)
 
     runner.run(("cat",), input_file=asset_path)
 
@@ -149,17 +149,17 @@ def test_runner_passes_file_handle_to_openssh_stdin(
 
 def test_runner_retries_transient_disconnect_and_reopens_input_file(
     tmp_path: Path,
-    vast_ssh_module: Any,
+    ssh_module: Any,
     monkeypatch: Any,
 ) -> None:
     """Killed upload connections should retry from the beginning with jittered backoff."""
-    connection = vast_ssh_module.VastSshConnection(
+    connection = ssh_module.SshConnection(
         host="ssh.example.invalid",
         port=22,
         known_hosts_path=(tmp_path / "known-hosts").resolve(),
     )
     delays: list[float] = []
-    runner = vast_ssh_module.VastSshRunner(
+    runner = ssh_module.SshRunner(
         connection,
         sleep=delays.append,
         random_unit=lambda: 0.5,
@@ -180,14 +180,14 @@ def test_runner_retries_transient_disconnect_and_reopens_input_file(
         input_handle = kwargs["stdin"]
         uploaded_payloads.append(input_handle.read())
         returncode, stderr = next(responses)
-        return vast_ssh_module.subprocess.CompletedProcess(
+        return ssh_module.subprocess.CompletedProcess(
             args=command,
             returncode=returncode,
             stdout=b"",
             stderr=stderr,
         )
 
-    monkeypatch.setattr(vast_ssh_module.subprocess, "run", fake_run)
+    monkeypatch.setattr(ssh_module.subprocess, "run", fake_run)
 
     result = runner.run(("python", "upload.py"), input_file=asset_path)
 
@@ -198,17 +198,17 @@ def test_runner_retries_transient_disconnect_and_reopens_input_file(
 
 def test_runner_does_not_retry_ssh_authentication_failure(
     tmp_path: Path,
-    vast_ssh_module: Any,
+    ssh_module: Any,
     monkeypatch: Any,
 ) -> None:
     """Credential rejection should remain immediate and actionable."""
-    connection = vast_ssh_module.VastSshConnection(
+    connection = ssh_module.SshConnection(
         host="ssh.example.invalid",
         port=22,
         known_hosts_path=(tmp_path / "known-hosts").resolve(),
     )
     delays: list[float] = []
-    runner = vast_ssh_module.VastSshRunner(connection, sleep=delays.append)
+    runner = ssh_module.SshRunner(connection, sleep=delays.append)
     call_count = 0
 
     def fake_run(command: list[str], **kwargs: object) -> object:
@@ -216,16 +216,16 @@ def test_runner_does_not_retry_ssh_authentication_failure(
         nonlocal call_count
         del kwargs
         call_count += 1
-        return vast_ssh_module.subprocess.CompletedProcess(
+        return ssh_module.subprocess.CompletedProcess(
             args=command,
             returncode=255,
             stdout=b"",
             stderr=b"root@host: Permission denied (publickey).",
         )
 
-    monkeypatch.setattr(vast_ssh_module.subprocess, "run", fake_run)
+    monkeypatch.setattr(ssh_module.subprocess, "run", fake_run)
 
-    with pytest.raises(vast_ssh_module.VastSshError, match="Permission denied"):
+    with pytest.raises(ssh_module.SshError, match="Permission denied"):
         runner.run(("true",))
 
     assert call_count == 1
@@ -234,17 +234,17 @@ def test_runner_does_not_retry_ssh_authentication_failure(
 
 def test_runner_bounds_repeated_transient_disconnects(
     tmp_path: Path,
-    vast_ssh_module: Any,
+    ssh_module: Any,
     monkeypatch: Any,
 ) -> None:
     """Persistent connection loss should fail after the configured attempt budget."""
-    connection = vast_ssh_module.VastSshConnection(
+    connection = ssh_module.SshConnection(
         host="ssh.example.invalid",
         port=22,
         known_hosts_path=(tmp_path / "known-hosts").resolve(),
     )
     delays: list[float] = []
-    runner = vast_ssh_module.VastSshRunner(
+    runner = ssh_module.SshRunner(
         connection,
         retry_attempts=3,
         sleep=delays.append,
@@ -254,17 +254,17 @@ def test_runner_bounds_repeated_transient_disconnects(
     def fake_run(command: list[str], **kwargs: object) -> object:
         """Always report the killed connection observed against Vast."""
         del kwargs
-        return vast_ssh_module.subprocess.CompletedProcess(
+        return ssh_module.subprocess.CompletedProcess(
             args=command,
             returncode=255,
             stdout=b"",
             stderr=b"Connection closed by 54.80.37.79 port 11714",
         )
 
-    monkeypatch.setattr(vast_ssh_module.subprocess, "run", fake_run)
+    monkeypatch.setattr(ssh_module.subprocess, "run", fake_run)
 
     with pytest.raises(
-        vast_ssh_module.VastSshError,
+        ssh_module.SshError,
         match="after 3 transport attempts",
     ):
         runner.run(("true",), check=False)
@@ -274,17 +274,17 @@ def test_runner_bounds_repeated_transient_disconnects(
 
 def test_runner_allows_one_attempt_for_outer_readiness_polling(
     tmp_path: Path,
-    vast_ssh_module: Any,
+    ssh_module: Any,
     monkeypatch: Any,
 ) -> None:
     """An outer readiness loop should not multiply every probe by transport retries."""
-    connection = vast_ssh_module.VastSshConnection(
+    connection = ssh_module.SshConnection(
         host="ssh.example.invalid",
         port=22,
         known_hosts_path=(tmp_path / "known-hosts").resolve(),
     )
     delays: list[float] = []
-    runner = vast_ssh_module.VastSshRunner(
+    runner = ssh_module.SshRunner(
         connection,
         retry_attempts=4,
         sleep=delays.append,
@@ -296,16 +296,16 @@ def test_runner_allows_one_attempt_for_outer_readiness_polling(
         nonlocal call_count
         del kwargs
         call_count += 1
-        return vast_ssh_module.subprocess.CompletedProcess(
+        return ssh_module.subprocess.CompletedProcess(
             args=command,
             returncode=255,
             stdout=b"",
             stderr=b"Connection closed by 54.80.37.79 port 11714",
         )
 
-    monkeypatch.setattr(vast_ssh_module.subprocess, "run", fake_run)
+    monkeypatch.setattr(ssh_module.subprocess, "run", fake_run)
 
-    with pytest.raises(vast_ssh_module.VastSshError, match="Connection closed"):
+    with pytest.raises(ssh_module.SshError, match="Connection closed"):
         runner.run(("true",), transport_attempts=1)
 
     assert call_count == 1
@@ -313,11 +313,11 @@ def test_runner_allows_one_attempt_for_outer_readiness_polling(
 
 
 def test_volume_backend_writes_atomically_and_caches_existence(
-    vast_ssh_module: Any,
+    ssh_module: Any,
 ) -> None:
     """Direct instance storage should satisfy the sync engine's volume protocol."""
-    runner = FakeRunner(vast_ssh_module)
-    backend = vast_ssh_module.VastSshVolumeBackend(runner=runner)
+    runner = FakeRunner(ssh_module)
+    backend = ssh_module.SshVolumeBackend(runner=runner)
 
     assert backend.exists("models/aa/model.bin") is False
     backend.put_bytes(b"weights", "models/aa/model.bin")
@@ -332,12 +332,12 @@ def test_volume_backend_writes_atomically_and_caches_existence(
 
 
 def test_volume_backend_streams_files_without_reading_them_into_memory(
-    vast_ssh_module: Any,
+    ssh_module: Any,
     tmp_path: Path,
 ) -> None:
     """Large fallback uploads should hand a file stream to OpenSSH instead of bytes."""
-    runner = FakeRunner(vast_ssh_module)
-    backend = vast_ssh_module.VastSshVolumeBackend(runner=runner)
+    runner = FakeRunner(ssh_module)
+    backend = ssh_module.SshVolumeBackend(runner=runner)
     asset_path = tmp_path / "model.safetensors"
     asset_path.write_bytes(b"streamed-model")
 
@@ -351,7 +351,7 @@ def test_volume_backend_streams_files_without_reading_them_into_memory(
 
 
 def test_atomic_writer_refuses_to_publish_truncated_upload(
-    vast_ssh_module: Any,
+    ssh_module: Any,
     tmp_path: Path,
 ) -> None:
     """A killed SSH stream must not publish partial content at the final path."""
@@ -361,7 +361,7 @@ def test_atomic_writer_refuses_to_publish_truncated_upload(
         [
             sys.executable,
             "-c",
-            vast_ssh_module._ATOMIC_STDIN_WRITER,
+            ssh_module._ATOMIC_STDIN_WRITER,
             "100",
             str(target),
         ],
@@ -377,13 +377,13 @@ def test_atomic_writer_refuses_to_publish_truncated_upload(
 
 
 def test_huggingface_materialization_keeps_token_out_of_command_arguments(
-    vast_ssh_module: Any,
+    ssh_module: Any,
     huggingface_assets_module: Any,
     tmp_path: Path,
 ) -> None:
     """Private Hub credentials should travel only inside SSH standard input."""
-    runner = FakeRunner(vast_ssh_module)
-    backend = vast_ssh_module.VastSshVolumeBackend(runner=runner)
+    runner = FakeRunner(ssh_module)
+    backend = ssh_module.SshVolumeBackend(runner=runner)
     asset_path = tmp_path / "model.safetensors"
     asset_path.write_bytes(b"registered-model")
     source = huggingface_assets_module.HuggingFaceAssetSource(
@@ -413,12 +413,12 @@ def test_huggingface_materialization_keeps_token_out_of_command_arguments(
 
 
 def test_r2_materialization_keeps_signed_url_out_of_ssh_arguments(
-    vast_ssh_module: Any,
+    ssh_module: Any,
     r2_cache_module: Any,
 ) -> None:
     """Vast transfers should receive temporary R2 URLs only through standard input."""
-    runner = FakeRunner(vast_ssh_module)
-    backend = vast_ssh_module.VastSshVolumeBackend(runner=runner)
+    runner = FakeRunner(ssh_module)
+    backend = ssh_module.SshVolumeBackend(runner=runner)
     signed_url = (
         "https://account.r2.cloudflarestorage.com/object?X-Amz-Signature=secret"
     )
@@ -445,12 +445,12 @@ def test_r2_materialization_keeps_signed_url_out_of_ssh_arguments(
 
 
 def test_r2_preflight_keeps_signed_url_out_of_ssh_arguments(
-    vast_ssh_module: Any,
+    ssh_module: Any,
     r2_cache_module: Any,
 ) -> None:
     """Vast authorization probes should receive signed URLs only through stdin."""
-    runner = FakeRunner(vast_ssh_module)
-    backend = vast_ssh_module.VastSshVolumeBackend(runner=runner)
+    runner = FakeRunner(ssh_module)
+    backend = ssh_module.SshVolumeBackend(runner=runner)
     request = r2_cache_module.R2WorkerPreflightRequest(
         url="https://account.r2.cloudflarestorage.com/missing?signature=secret",
         allowed_host="account.r2.cloudflarestorage.com",
@@ -471,7 +471,7 @@ def test_r2_preflight_keeps_signed_url_out_of_ssh_arguments(
 
 
 def test_r2_writeback_upload_propagates_foreground_cancellation(
-    vast_ssh_module: Any,
+    ssh_module: Any,
     r2_cache_module: Any,
 ) -> None:
     """A Vast background upload should terminate when foreground work resumes."""
@@ -483,11 +483,11 @@ def test_r2_writeback_upload_propagates_foreground_cancellation(
             """Reject the first command that observes the active cancellation."""
             cancellation_check = kwargs.get("cancellation_check")
             if cancellation_check is not None and cancellation_check():
-                raise vast_ssh_module.VastSshCancelledError("foreground resumed")
+                raise ssh_module.SshCancelledError("foreground resumed")
             return super().run(remote_argv, **kwargs)
 
-    runner = CancellingRunner(vast_ssh_module)
-    backend = vast_ssh_module.VastSshVolumeBackend(runner=runner)
+    runner = CancellingRunner(ssh_module)
+    backend = ssh_module.SshVolumeBackend(runner=runner)
     plan = r2_cache_module.R2UploadPlan(
         key=f"cache/{'a' * 64}",
         sha256="a" * 64,
@@ -506,15 +506,15 @@ def test_r2_writeback_upload_propagates_foreground_cancellation(
 
 
 def test_materializer_bundle_is_self_contained_and_executable(
-    vast_ssh_module: Any,
+    ssh_module: Any,
     tmp_path: Path,
 ) -> None:
     """The uploaded zipapp should load without worker-image package sources."""
     bundle_path = tmp_path / "materializer.pyz"
-    bundle = vast_ssh_module._huggingface_materializer_bundle()
+    bundle = ssh_module._huggingface_materializer_bundle()
     bundle_path.write_bytes(bundle)
 
-    assert vast_ssh_module._huggingface_materializer_bundle() == bundle
+    assert ssh_module._huggingface_materializer_bundle() == bundle
 
     completed = subprocess.run(
         [sys.executable, str(bundle_path)],
@@ -531,12 +531,12 @@ def test_materializer_bundle_is_self_contained_and_executable(
 
 def test_runner_terminates_active_ssh_process_when_cancelled(
     tmp_path: Path,
-    vast_ssh_module: Any,
+    ssh_module: Any,
     monkeypatch: Any,
 ) -> None:
     """Prompt cancellation should terminate an in-flight OpenSSH subprocess."""
-    runner = vast_ssh_module.VastSshRunner(
-        vast_ssh_module.VastSshConnection(
+    runner = ssh_module.SshRunner(
+        ssh_module.SshConnection(
             host="ssh.example.invalid",
             port=22,
             known_hosts_path=(tmp_path / "known-hosts").resolve(),
@@ -572,13 +572,13 @@ def test_runner_terminates_active_ssh_process_when_cancelled(
 
     process = FakeProcess()
     monkeypatch.setattr(
-        vast_ssh_module.subprocess,
+        ssh_module.subprocess,
         "Popen",
         lambda *args, **kwargs: process,
     )
     checks = iter((False, True))
 
-    with pytest.raises(vast_ssh_module.VastSshCancelledError, match="cancelled"):
+    with pytest.raises(ssh_module.SshCancelledError, match="cancelled"):
         runner.run(("python", "worker.py"), cancellation_check=lambda: next(checks))
 
     assert process.terminated is True
@@ -587,9 +587,9 @@ def test_runner_terminates_active_ssh_process_when_cancelled(
 @pytest.mark.parametrize("path", ["../secret", "a/../../secret", ".", ""])
 def test_volume_backend_rejects_path_traversal(
     path: str,
-    vast_ssh_module: Any,
+    ssh_module: Any,
 ) -> None:
     """Remote uploads must remain below the dedicated storage root."""
-    backend = vast_ssh_module.VastSshVolumeBackend(runner=FakeRunner(vast_ssh_module))
-    with pytest.raises(ValueError, match="Unsafe Vast storage path"):
+    backend = ssh_module.SshVolumeBackend(runner=FakeRunner(ssh_module))
+    with pytest.raises(ValueError, match="Unsafe SSH storage path"):
         backend.put_bytes(b"secret", path)
