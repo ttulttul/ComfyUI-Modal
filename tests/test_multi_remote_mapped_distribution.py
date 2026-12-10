@@ -421,6 +421,45 @@ def test_replica_lane_placements_deduplicates_shared_environment_ids(
     assert [r["execution_environment_id"] for r in replicas] == ["ssh-2", "modal:L40S"]
 
 
+def test_bridge_key_matches_across_heterogeneous_modal_and_colab_replicas(
+    extension_package: Any,
+    remote_executor_router_module: Any,
+) -> None:
+    """Run-once bridge keys must match between primary and replica across providers."""
+    session_mod = _mod(extension_package, "session_state")
+    primary = {
+        "component_id": "911:900",
+        "execution_provider": "colab",
+        "execution_environment_id": "colab-0",
+        "colab_session_name": "sess-0",
+        "modal_gpu": "L40S",
+        "modal_max_containers": 4,
+        "remote_session": {"session_id": "s1"},
+        "subgraph_prompt": {"1": {"class_type": "Dummy", "inputs": {}}},
+    }
+    replica = remote_executor_router_module._replica_payload(
+        primary,
+        {
+            "execution_provider": "colab",
+            "execution_environment_id": "colab-1",
+            "colab_session_name": "sess-1",
+        },
+    )
+    key_primary = session_mod.stable_session_bridge_key(
+        producer_payload=primary,
+        producer_inputs={},
+        node_id="1",
+        output_index=0,
+    )
+    key_replica = session_mod.stable_session_bridge_key(
+        producer_payload=replica,
+        producer_inputs={},
+        node_id="1",
+        output_index=0,
+    )
+    assert key_primary == key_replica
+
+
 def test_router_fans_out_mapped_items_across_ssh_and_modal_lanes(
     extension_package: Any,
     remote_executor_router_module: Any,
