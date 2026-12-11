@@ -1362,6 +1362,17 @@ def _build_stamped_component_payload(
         for placement in mapped_lane_placements:
             if isinstance(placement, dict):
                 placement[DEFERRED_READINESS_TOKEN_KEY] = state.readiness.token
+    provider_metadata = _configured_provider_metadata(
+        execution_plan=state.execution_plan,
+        assignment=assignment,
+        vast_leases_by_environment=state.vast_leases,
+    )
+    if (
+        state.readiness is not None
+        and assignment.environment_id in state.pending_environment_ids
+    ):
+        provider_metadata = dict(provider_metadata or {})
+        provider_metadata[DEFERRED_READINESS_TOKEN_KEY] = state.readiness.token
     _stamp_execution_assignment(
         payload,
         assignment,
@@ -1370,18 +1381,9 @@ def _build_stamped_component_payload(
         _execution_location_for_assignment(
             assignment, state.ssh_hosts, state.vast_leases, state.colab_leases
         ),
-        _configured_provider_metadata(
-            execution_plan=state.execution_plan,
-            assignment=assignment,
-            vast_leases_by_environment=state.vast_leases,
-        ),
+        provider_metadata,
         mapped_lane_placements=mapped_lane_placements,
     )
-    if (
-        state.readiness is not None
-        and assignment.environment_id in state.pending_environment_ids
-    ):
-        payload[DEFERRED_READINESS_TOKEN_KEY] = state.readiness.token
     implicitly_mapped_sources = _implicitly_mapped_boundary_output_sources(
         component=component,
         original_prompt=state.prompt,
