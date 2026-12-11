@@ -379,7 +379,7 @@ def test_apply_prepared_environment_to_payload_stamps_modal_volume_reload(
     assert resolved["requires_volume_reload"] is True
     assert resolved["volume_reload_marker"] == "marker-42"
     assert resolved["uploaded_volume_paths"] == ["/vol/model.safetensors"]
-    assert resolved["custom_nodes_bundle"]["remote_path"] == "/vol/custom_nodes.tar"
+    assert resolved["custom_nodes_bundle"] == "/vol/custom_nodes.tar"
 
 
 class _DummyRemoteNode:
@@ -577,7 +577,7 @@ def test_rewrite_prompt_returns_on_first_ready_environment(
     assert client.calls[1]["component_id"] == "2"
     assert DEFERRED_READINESS_TOKEN_KEY not in client.calls[1]
     assert client.calls[1]["subgraph_prompt"]["2"]["synced_by"] == "slow"
-    assert client.calls[1]["custom_nodes_bundle"]["remote_path"] == "/remote/slow.tar"
+    assert client.calls[1]["custom_nodes_bundle"] == "/remote/slow.tar"
 
 
 def test_mapped_lane_dynamic_joining_runs_ready_lane_immediately_and_tolerates_slow_lane_failure(
