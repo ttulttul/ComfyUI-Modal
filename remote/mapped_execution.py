@@ -1626,7 +1626,23 @@ async def _invoke_implicitly_mapped_subgraph_async(
                         return
                 if use_seeded_remote_lanes or use_provider_seeded_lanes:
                     _emit_local_mapped_lane_progress_start(payload, lane_index)
-                    await seed_lane(lane_index)
+                    try:
+                        await seed_lane(lane_index)
+                    except Exception as seed_exc:
+                        if _exception_indicates_interruption(seed_exc):
+                            raise
+                        if active_lanes > 1 and not all_items_completed.is_set():
+                            active_lanes -= 1
+                            logger.warning(
+                                "Skipping mapped lane %d for component=%s after lane seeding "
+                                "failed (%s); %d lane(s) remain active.",
+                                lane_index,
+                                payload.get("component_id"),
+                                seed_exc,
+                                active_lanes,
+                            )
+                            return
+                        raise
                 elif use_provider_lanes:
                     _emit_local_mapped_lane_progress_start(payload, lane_index)
                 while True:

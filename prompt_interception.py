@@ -1110,7 +1110,7 @@ def _prepare_rewrite_assets_deferred(
     ready_preparations: dict[str, _EnvironmentAssetPreparationResult] = {}
     for environment_id in components_by_environment:
         prepared = readiness.get_if_ready(environment_id)
-        if prepared is not None:
+        if prepared is not None and environment_id not in deferred_acquirers:
             ready_preparations[environment_id] = _EnvironmentAssetPreparationResult(
                 environment_id=prepared.environment_id,
                 custom_nodes_bundle=prepared.custom_nodes_bundle,
@@ -1360,10 +1360,7 @@ def _build_stamped_component_payload(
     )
     if state.readiness is not None and mapped_lane_placements:
         for placement in mapped_lane_placements:
-            if (
-                isinstance(placement, dict)
-                and placement.get("execution_environment_id") in state.pending_environment_ids
-            ):
+            if isinstance(placement, dict):
                 placement[DEFERRED_READINESS_TOKEN_KEY] = state.readiness.token
     _stamp_execution_assignment(
         payload,
