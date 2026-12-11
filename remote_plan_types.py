@@ -179,6 +179,7 @@ class RewriteSummary:
     execution_locations_by_environment: dict[str, str] = field(
         default_factory=dict
     )
+    deferred_readiness_token: str | None = None
 
 
 @dataclass

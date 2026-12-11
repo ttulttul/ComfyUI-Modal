@@ -942,33 +942,87 @@ def _plan_configured_component_execution(
     mapped_lane_environment_ids: dict[str, tuple[str, ...]] = {}
     vast_leases_by_slot: dict[tuple[str, int], Any] = {}
     colab_leases_by_slot: dict[tuple[str, int], Any] = {}
-    vast_leases = _prepare_selected_vast_capacity(
-        assignments=assignments,
-        configuration_set=configuration_set,
-        requirements_by_component=requirements_by_component,
-        vast_quotes=vast_quotes,
-        vast_service=vast_service,
-        status_callback=status_callback,
-        environment_status_callback=environment_status_callback,
-        mapped_component_ids=effective_mapped_ids,
-        mapped_item_counts=mapped_item_counts,
-        mapped_lane_environment_ids=mapped_lane_environment_ids,
-        planned_lane_assignments=planned_lane_assignments,
-        acquired_leases_by_slot=vast_leases_by_slot,
+    all_planned_assignments = list(assignments.values()) + [
+        lane_assignment
+        for lane_assignments in planned_lane_assignments.values()
+        for lane_assignment in lane_assignments
+    ]
+    has_vast = any(
+        assignment.provider is ExecutionProvider.VAST
+        for assignment in all_planned_assignments
     )
-    colab_leases = prepare_selected_colab_capacity(
-        assignments=assignments,
-        configuration_set=configuration_set,
-        colab_service=colab_service,
-        status_callback=status_callback,
-        environment_status_callback=environment_status_callback,
-        cancellation_check=cancellation_check,
-        mapped_component_ids=effective_mapped_ids,
-        mapped_item_counts=mapped_item_counts,
-        mapped_lane_environment_ids=mapped_lane_environment_ids,
-        planned_lane_assignments=planned_lane_assignments,
-        acquired_leases_by_slot=colab_leases_by_slot,
+    has_colab = any(
+        assignment.provider is ExecutionProvider.COLAB
+        for assignment in all_planned_assignments
     )
+    if has_vast and has_colab:
+        vast_lane_map: dict[str, tuple[str, ...]] = {}
+        colab_lane_map: dict[str, tuple[str, ...]] = {}
+        with ThreadPoolExecutor(
+            max_workers=2,
+            thread_name_prefix="comfy-provider-capacity",
+        ) as executor:
+            vast_future = executor.submit(
+                _prepare_selected_vast_capacity,
+                assignments=assignments,
+                configuration_set=configuration_set,
+                requirements_by_component=requirements_by_component,
+                vast_quotes=vast_quotes,
+                vast_service=vast_service,
+                status_callback=status_callback,
+                environment_status_callback=environment_status_callback,
+                mapped_component_ids=effective_mapped_ids,
+                mapped_item_counts=mapped_item_counts,
+                mapped_lane_environment_ids=vast_lane_map,
+                planned_lane_assignments=planned_lane_assignments,
+                acquired_leases_by_slot=vast_leases_by_slot,
+            )
+            colab_future = executor.submit(
+                prepare_selected_colab_capacity,
+                assignments=assignments,
+                configuration_set=configuration_set,
+                colab_service=colab_service,
+                status_callback=status_callback,
+                environment_status_callback=environment_status_callback,
+                cancellation_check=cancellation_check,
+                mapped_component_ids=effective_mapped_ids,
+                mapped_item_counts=mapped_item_counts,
+                mapped_lane_environment_ids=colab_lane_map,
+                planned_lane_assignments=planned_lane_assignments,
+                acquired_leases_by_slot=colab_leases_by_slot,
+            )
+            vast_leases = vast_future.result()
+            colab_leases = colab_future.result()
+        mapped_lane_environment_ids.update(vast_lane_map)
+        mapped_lane_environment_ids.update(colab_lane_map)
+    else:
+        vast_leases = _prepare_selected_vast_capacity(
+            assignments=assignments,
+            configuration_set=configuration_set,
+            requirements_by_component=requirements_by_component,
+            vast_quotes=vast_quotes,
+            vast_service=vast_service,
+            status_callback=status_callback,
+            environment_status_callback=environment_status_callback,
+            mapped_component_ids=effective_mapped_ids,
+            mapped_item_counts=mapped_item_counts,
+            mapped_lane_environment_ids=mapped_lane_environment_ids,
+            planned_lane_assignments=planned_lane_assignments,
+            acquired_leases_by_slot=vast_leases_by_slot,
+        )
+        colab_leases = prepare_selected_colab_capacity(
+            assignments=assignments,
+            configuration_set=configuration_set,
+            colab_service=colab_service,
+            status_callback=status_callback,
+            environment_status_callback=environment_status_callback,
+            cancellation_check=cancellation_check,
+            mapped_component_ids=effective_mapped_ids,
+            mapped_item_counts=mapped_item_counts,
+            mapped_lane_environment_ids=mapped_lane_environment_ids,
+            planned_lane_assignments=planned_lane_assignments,
+            acquired_leases_by_slot=colab_leases_by_slot,
+        )
     mapped_lane_assignments = _resolve_mapped_lane_assignments(
         assignments=assignments,
         planned_lane_assignments=planned_lane_assignments,

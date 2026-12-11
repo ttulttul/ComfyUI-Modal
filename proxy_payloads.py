@@ -26,7 +26,7 @@ _PROXY_CACHE_CONTEXT_ID_KEY = "__comfy_modal_proxy_cache_context_id__"
 _VOLATILE_PROXY_CACHE_KEYS = frozenset({
     "prompt_id", "remote_session", "clear_remote_session", "extra_data",
     "requires_volume_reload", "volume_reload_marker", "uploaded_volume_paths",
-    "speculative_remote_prewarm_target",
+    "speculative_remote_prewarm_target", "deferred_readiness_token",
 })
 
 
@@ -204,6 +204,18 @@ def _sanitize_cache_surface_payload(payload: Mapping[str, Any]) -> dict[str, Any
         phase_payload = sanitized_payload.get(phase_name)
         if isinstance(phase_payload, Mapping):
             sanitized_payload[phase_name] = _sanitize_cache_surface_payload(dict(phase_payload))
+
+    mapped_lane_placements = sanitized_payload.get("mapped_lane_placements")
+    if isinstance(mapped_lane_placements, Sequence) and not isinstance(
+        mapped_lane_placements,
+        (str, bytes, bytearray),
+    ):
+        sanitized_payload["mapped_lane_placements"] = [
+            _sanitize_cache_surface_payload(dict(placement))
+            if isinstance(placement, Mapping)
+            else placement
+            for placement in mapped_lane_placements
+        ]
     return sanitized_payload
 
 
