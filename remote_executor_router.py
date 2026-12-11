@@ -375,14 +375,33 @@ async def _execute_on_every_lane_runtime(
         payload.get("component_id"),
         len(replicas),
     )
-    results = await asyncio.gather(
-        _execute_client_payload_async(client_for_payload(primary), primary, kwargs),
+    all_payloads = [primary, *replicas]
+    raw_results = await asyncio.gather(
         *(
-            _execute_client_payload_async(client_for_payload(replica), replica, kwargs)
-            for replica in replicas
+            _execute_client_payload_async(client_for_payload(lane_payload), lane_payload, kwargs)
+            for lane_payload in all_payloads
         ),
+        return_exceptions=True,
     )
-    return results[0]
+    first_success: Sequence[Any] | None = None
+    first_error: BaseException | None = None
+    for lane_payload, outcome in zip(all_payloads, raw_results, strict=True):
+        if isinstance(outcome, BaseException):
+            if first_error is None:
+                first_error = outcome
+            logger.warning(
+                "Skipping failed lane runtime environment=%s for run-once component=%s: %s",
+                lane_payload.get("execution_environment_id"),
+                payload.get("component_id"),
+                outcome,
+            )
+            continue
+        if first_success is None:
+            first_success = outcome
+    if first_success is not None:
+        return first_success
+    assert first_error is not None
+    raise first_error
 
 
 async def _execute_client_payload_async(
