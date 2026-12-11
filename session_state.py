@@ -5,12 +5,16 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
+from pathlib import Path
+import re
 import threading
 import time
 import dataclasses
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Callable, Mapping
+from uuid import uuid4
 
 try:
     from .durable_state import DurableObjectRef
@@ -423,7 +427,7 @@ _BRIDGE_KEY_PLACEMENT_FIELDS = frozenset(
         "invocation_id",
     }
 )
-_BRIDGE_KEY_PLACEMENT_PREFIXES = ("colab_", "vast_")
+_BRIDGE_KEY_PLACEMENT_PREFIXES = ("colab_", "vast_", "modal_")
 
 
 def _bridge_key_producer_payload(producer_payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -866,3 +870,97 @@ class InMemoryRemoteSessionBridgeStore:
             max(0.0, time.time() - bucket.created_at),
         )
         return bucket.record
+
+
+_BRIDGE_KEY_FILENAME_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,200}$")
+
+
+class FileRemoteSessionBridgeStore:
+    """Disk-backed store for durable remote session bridge records.
+
+    Survives worker process restarts on single-machine SSH/Colab/Vast runtimes
+    where no external shared Dict exists.
+    """
+
+    def __init__(self, root: Path) -> None:
+        """Initialize the file-backed bridge store rooted at ``root``."""
+        self.root = root.expanduser().resolve()
+        self._lock = threading.Lock()
+        self._cache: dict[str, RemoteSessionBridgeRecord] = {}
+
+    def _record_path(self, bridge_key: str) -> Path:
+        """Return the safe JSON file path for one validated bridge key."""
+        normalized = str(bridge_key).strip()
+        if not normalized or not _BRIDGE_KEY_FILENAME_PATTERN.match(normalized):
+            raise RemoteSessionStateError(
+                f"Invalid remote session bridge key {bridge_key!r}."
+            )
+        return self.root / f"{normalized}.json"
+
+    def put_record(self, record: RemoteSessionBridgeRecord) -> None:
+        """Atomically persist one durable bridge record to disk and cache it."""
+        target = self._record_path(record.bridge_key)
+        encoded = json.dumps(
+            record.to_payload(),
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        with self._lock:
+            self.root.mkdir(parents=True, exist_ok=True)
+            replaced = target.exists()
+            temp_path = target.with_suffix(f".{uuid4().hex}.tmp")
+            try:
+                temp_path.write_bytes(encoded)
+                os.replace(temp_path, target)
+            except OSError:
+                temp_path.unlink(missing_ok=True)
+                raise
+            self._cache[record.bridge_key] = record
+        logger.info(
+            "Persisted remote session bridge record bridge_key=%s node_id=%s output_index=%d result=%s.",
+            record.bridge_key,
+            record.node_id,
+            record.output_index,
+            "replace" if replaced else "create",
+        )
+
+    def get_record(self, bridge_key: str) -> RemoteSessionBridgeRecord:
+        """Return one bridge record from cache or disk, raising when missing."""
+        target = self._record_path(bridge_key)
+        with self._lock:
+            cached = self._cache.get(bridge_key)
+        if cached is not None:
+            return cached
+        try:
+            raw_payload = json.loads(target.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            logger.warning(
+                "Remote session bridge lookup missed bridge_key=%s reason=file-missing.",
+                bridge_key,
+            )
+            raise RemoteSessionStateError(
+                f"Remote session bridge record {bridge_key!r} was not found."
+            ) from None
+        except (OSError, json.JSONDecodeError) as exc:
+            logger.warning(
+                "Remote session bridge lookup failed bridge_key=%s error=%s.",
+                bridge_key,
+                exc,
+            )
+            raise RemoteSessionStateError(
+                f"Remote session bridge record {bridge_key!r} could not be read: {exc}"
+            ) from exc
+        if not isinstance(raw_payload, Mapping):
+            raise RemoteSessionStateError(
+                f"Remote session bridge record {bridge_key!r} payload must be a mapping."
+            )
+        record = RemoteSessionBridgeRecord.from_payload(raw_payload)
+        with self._lock:
+            self._cache[bridge_key] = record
+        logger.info(
+            "Resolved remote session bridge record from disk bridge_key=%s node_id=%s output_index=%d.",
+            bridge_key,
+            record.node_id,
+            record.output_index,
+        )
+        return record

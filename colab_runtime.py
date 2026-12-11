@@ -32,7 +32,7 @@ if __package__:
         select_remote_torch_build,
     )
     from .ssh_runtime import worker_runtime_source_files
-    from .vast_ssh import VastSshCancelledError, VastSshError, VastSshRunner
+    from .ssh import SshCancelledError, SshError, SshRunner
 else:  # pragma: no cover - direct debugging imports.
     from colab_models import ColabTorchSource
     from colab_ssh import COLAB_REMOTE_ENVIRONMENT_FILE
@@ -44,7 +44,7 @@ else:  # pragma: no cover - direct debugging imports.
         select_remote_torch_build,
     )
     from ssh_runtime import worker_runtime_source_files
-    from vast_ssh import VastSshCancelledError, VastSshError, VastSshRunner
+    from ssh import SshCancelledError, SshError, SshRunner
 
 logger = logging.getLogger(__name__)
 
@@ -362,7 +362,7 @@ class ColabRuntimeState:
 class ColabRuntimeManager:
     """Prepare one Colab runtime and keep its worker process ready."""
 
-    runner: VastSshRunner
+    runner: SshRunner
     configuration: ColabRuntimeConfiguration
     source_bundle: Callable[[], bytes]
     status_callback: Callable[[str], None] | None = None
@@ -433,9 +433,9 @@ class ColabRuntimeManager:
                 timeout_seconds=120.0,
                 cancellation_check=self.cancellation_check,
             )
-        except VastSshCancelledError:
+        except SshCancelledError:
             raise
-        except VastSshError as exc:
+        except SshError as exc:
             logger.info("Colab worker probe failed: %s", exc)
             return None
         if result.returncode != 0:
@@ -534,7 +534,7 @@ class ColabRuntimeManager:
     def _raise_if_cancelled(self) -> None:
         """Stop setup between steps once the prompt has been cancelled."""
         if self.cancellation_check is not None and self.cancellation_check():
-            raise VastSshCancelledError("Colab runtime setup was cancelled.")
+            raise SshCancelledError("Colab runtime setup was cancelled.")
 
     def _emit_status(self, message: str) -> None:
         """Forward one setup update to the workflow UI when available."""
@@ -544,7 +544,7 @@ class ColabRuntimeManager:
 
 
 def _run_streamed_script(
-    runner: VastSshRunner,
+    runner: SshRunner,
     script: str,
     *,
     timeout_seconds: float,
@@ -588,7 +588,7 @@ def _run_streamed_script(
         timer.cancel()
         finished.set()
     if cancelled.is_set():
-        raise VastSshCancelledError("Colab dependency bootstrap was cancelled.")
+        raise SshCancelledError("Colab dependency bootstrap was cancelled.")
     stderr_thread.join(timeout=5.0)
     stderr_text = b"".join(stderr_chunks)[-16384:].decode("utf-8", errors="replace")
     if returncode != 0:

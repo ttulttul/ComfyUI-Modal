@@ -86,11 +86,15 @@ class RemoteExecutorRouterClient:
         started_at = time.monotonic()
         if _requires_provider_mapped_fan_out(client, resolved_payload, kwargs):
             result = asyncio.run(
-                _execute_provider_mapped_fan_out(client, resolved_payload, kwargs)
+                _execute_provider_mapped_fan_out(
+                    self._client_for_payload, resolved_payload, kwargs
+                )
             )
         elif _replica_lane_placements(resolved_payload):
             result = asyncio.run(
-                _execute_on_every_lane_runtime(client, resolved_payload, kwargs)
+                _execute_on_every_lane_runtime(
+                    self._client_for_payload, resolved_payload, kwargs
+                )
             )
         else:
             result = client.execute_payload(resolved_payload, kwargs)
@@ -108,11 +112,11 @@ class RemoteExecutorRouterClient:
         started_at = time.monotonic()
         if _requires_provider_mapped_fan_out(client, resolved_payload, kwargs):
             result = await _execute_provider_mapped_fan_out(
-                client, resolved_payload, kwargs
+                self._client_for_payload, resolved_payload, kwargs
             )
         elif _replica_lane_placements(resolved_payload):
             result = await _execute_on_every_lane_runtime(
-                client, resolved_payload, kwargs
+                self._client_for_payload, resolved_payload, kwargs
             )
         else:
             result = await _execute_client_payload_async(
@@ -196,18 +200,27 @@ class RemoteExecutorRouterClient:
         )
 
 
+def _has_multi_lane_placements(payload: Mapping[str, Any]) -> bool:
+    """Return whether a payload carries explicit multi-runtime lane placements."""
+    raw = payload.get("mapped_lane_placements")
+    return isinstance(raw, list) and len(raw) > 1
+
+
 def _requires_provider_mapped_fan_out(
     client: RemoteExecutorClient,
     payload: Mapping[str, Any],
     kwargs: Mapping[str, Any],
 ) -> bool:
-    """Return whether a non-Modal provider must fan out zipped mapped inputs on the host.
+    """Return whether the host router must fan out zipped mapped inputs.
 
-    The Modal client performs this fan-out inside ``invoke_remote_engine_async``.
-    SSH and Vast workers execute exactly the payload they receive, so without a
-    host-side split a ``ModalMapInput`` list would reach one node as a single value.
+    A single-configuration Modal component performs its fan-out natively inside
+    ``invoke_remote_engine_async``. Non-Modal providers and multi-configuration
+    components with explicit ``mapped_lane_placements`` fan out on the host so
+    every configured remote receives items from the shared queue.
     """
-    if isinstance(client, ModalRemoteExecutorClient):
+    if isinstance(client, ModalRemoteExecutorClient) and not _has_multi_lane_placements(
+        payload
+    ):
         return False
     if payload.get("payload_kind") != "subgraph":
         return False
@@ -217,17 +230,27 @@ def _requires_provider_mapped_fan_out(
 
 
 async def _execute_provider_mapped_fan_out(
-    client: RemoteExecutorClient,
+    client_for_payload: Callable[[Mapping[str, Any]], RemoteExecutorClient],
     payload: Mapping[str, Any],
     kwargs: Mapping[str, Any],
 ) -> Sequence[Any]:
-    """Run the shared mapped orchestration with every phase executed by ``client``."""
-    from .remote.modal_app import _invoke_implicitly_mapped_subgraph_async
+    """Run the shared mapped orchestration, routing each lane to its provider client."""
+    from .remote.modal_app import (
+        _invoke_implicitly_mapped_subgraph_async,
+        invoke_remote_engine_async,
+    )
 
     async def invoke_with_client(phase_payload: dict[str, Any], phase_inputs: bytes) -> bytes:
-        """Execute one phase, item, or cleanup payload on the provider client."""
+        """Execute one phase, item, or cleanup payload on the lane's provider client."""
+        lane_client = client_for_payload(phase_payload)
+        if isinstance(lane_client, ModalRemoteExecutorClient):
+            return await invoke_remote_engine_async(
+                dict(phase_payload),
+                phase_inputs,
+                allow_implicit_mapping=False,
+            )
         outputs = await _execute_client_payload_async(
-            client,
+            lane_client,
             phase_payload,
             deserialize_node_inputs(phase_inputs),
         )
@@ -247,11 +270,11 @@ async def _execute_provider_mapped_fan_out(
 
 
 def _replica_lane_placements(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """Return the other runtimes a run-once split part must also run on.
+    """Return the other distinct runtimes a run-once split part must also run on.
 
-    A list component spread over several Colab or Vast runtimes is split into a
-    run-once part and a per-item part. The run-once part leaves its results on
-    the runtime it ran on as provider-local references, so it must run on every
+    A list component spread over several runtimes is split into a run-once part
+    and a per-item part. The run-once part leaves its results on the runtime it
+    ran on as provider-local references, so it must run once on every distinct
     lane runtime for that lane's items to find them. The per-item part itself
     (``clear_remote_session``) is fanned out separately and never replicated.
     """
@@ -261,12 +284,37 @@ def _replica_lane_placements(payload: Mapping[str, Any]) -> list[dict[str, Any]]
     if payload.get("clear_remote_session") or payload.get("remote_session") is None:
         return []
     primary_environment_id = payload.get("execution_environment_id")
-    return [
-        dict(placement)
-        for placement in raw
-        if isinstance(placement, Mapping)
-        and placement.get("execution_environment_id") != primary_environment_id
-    ]
+    seen_environments: set[Any] = {primary_environment_id}
+    replicas: list[dict[str, Any]] = []
+    for placement in raw:
+        if not isinstance(placement, Mapping):
+            continue
+        environment_id = placement.get("execution_environment_id")
+        if environment_id in seen_environments:
+            continue
+        seen_environments.add(environment_id)
+        replicas.append(dict(placement))
+    return replicas
+
+
+_REPLICA_STRIP_KEYS = frozenset(
+    {
+        "execution_provider",
+        "execution_environment_id",
+        "execution_worker_index",
+        "execution_location",
+        "execution_history_signature",
+        "remote_configuration_id",
+        "remote_configuration_name",
+        "ssh_host_config",
+        "modal_gpu",
+        "modal_max_containers",
+        "modal_scaledown_window_seconds",
+        "modal_min_containers",
+        "modal_buffer_containers",
+    }
+)
+_REPLICA_STRIP_PREFIXES = ("colab_", "vast_")
 
 
 def _replica_payload(
@@ -276,6 +324,9 @@ def _replica_payload(
     """Return a quiet copy of one run-once payload routed to another lane runtime."""
     replica = dict(payload)
     replica.pop("mapped_lane_placements", None)
+    for key in list(replica):
+        if key in _REPLICA_STRIP_KEYS or key.startswith(_REPLICA_STRIP_PREFIXES):
+            replica.pop(key, None)
     replica.update(placement)
     replica["suppress_status_stream"] = True
     replica["capture_remote_outputs"] = False
@@ -283,7 +334,7 @@ def _replica_payload(
 
 
 async def _execute_on_every_lane_runtime(
-    client: RemoteExecutorClient,
+    client_for_payload: Callable[[Mapping[str, Any]], RemoteExecutorClient],
     payload: Mapping[str, Any],
     kwargs: Mapping[str, Any],
 ) -> Sequence[Any]:
@@ -305,8 +356,11 @@ async def _execute_on_every_lane_runtime(
         len(replicas),
     )
     results = await asyncio.gather(
-        _execute_client_payload_async(client, primary, kwargs),
-        *(_execute_client_payload_async(client, replica, kwargs) for replica in replicas),
+        _execute_client_payload_async(client_for_payload(primary), primary, kwargs),
+        *(
+            _execute_client_payload_async(client_for_payload(replica), replica, kwargs)
+            for replica in replicas
+        ),
     )
     return results[0]
 

@@ -48,11 +48,11 @@ if __package__:
     )
     from .settings import ModalSyncSettings, discover_comfyui_user_directory
     from .sync_engine import ModalAssetSyncEngine, SyncCancelledError
-    from .vast_ssh import (
-        VastSshCancelledError,
-        VastSshError,
-        VastSshRunner,
-        VastSshVolumeBackend,
+    from .ssh import (
+        SshCancelledError,
+        SshError,
+        SshRunner,
+        SshVolumeBackend,
     )
 else:  # pragma: no cover - direct debugging imports.
     from colab_cli import ColabCli, ColabCliCancelledError, ColabCliError
@@ -91,11 +91,11 @@ else:  # pragma: no cover - direct debugging imports.
     )
     from settings import ModalSyncSettings, discover_comfyui_user_directory
     from sync_engine import ModalAssetSyncEngine, SyncCancelledError
-    from vast_ssh import (
-        VastSshCancelledError,
-        VastSshError,
-        VastSshRunner,
-        VastSshVolumeBackend,
+    from ssh import (
+        SshCancelledError,
+        SshError,
+        SshRunner,
+        SshVolumeBackend,
     )
 
 logger = logging.getLogger(__name__)
@@ -255,7 +255,7 @@ class ColabService:
         except (
             ColabCliCancelledError,
             ColabLeaseCancelledError,
-            VastSshCancelledError,
+            SshCancelledError,
         ) as exc:
             logger.info("Cancelled Colab capacity preparation for slot %d: %s", slot, exc)
             raise SyncCancelledError("Remote workflow preparation was cancelled.") from exc
@@ -307,7 +307,7 @@ class ColabService:
         _emit(status_callback, f"Reusing Colab runtime {lease.session_name}")
         try:
             self._prepare(lease, profile, status_callback, cancellation_check)
-        except (ColabCliCancelledError, VastSshCancelledError):
+        except (ColabCliCancelledError, SshCancelledError):
             raise
         except (ColabCliError, OSError, RuntimeError, TimeoutError, ValueError) as exc:
             logger.warning(
@@ -415,7 +415,7 @@ class ColabService:
             remote_storage_root=str(configuration.storage_root),
         )
         return ModalAssetSyncEngine(
-            volume=VastSshVolumeBackend(runner, storage_root=configuration.storage_root),
+            volume=SshVolumeBackend(runner, storage_root=configuration.storage_root),
             settings=colab_settings,
             huggingface_asset_registry=self.huggingface_asset_registry,
             huggingface_asset_discovery=self.huggingface_asset_discovery,
@@ -437,7 +437,7 @@ class ColabService:
             identity_file=self.identity_file,
         )
 
-    def _runner(self, lease: ColabLeaseRecord) -> VastSshRunner:
+    def _runner(self, lease: ColabLeaseRecord) -> SshRunner:
         """Return the multiplexed SSH runner for one runtime."""
         return colab_ssh_runner(
             session_name=lease.session_name,

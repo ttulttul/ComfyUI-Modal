@@ -340,13 +340,24 @@ def _mapped_lane_placements_for_component(
     vast_leases_by_environment: Mapping[str, Any],
     colab_leases_by_environment: Mapping[str, Any],
     custom_nodes_bundles_by_environment: Mapping[str, Any] | None = None,
+    lane_assignments: Sequence[ExecutionAssignment] | None = None,
 ) -> list[dict[str, Any]]:
     """Build credential-free per-lane placement dicts for one mapped component."""
-    if len(lane_environment_ids) <= 1:
+    resolved_lanes: list[ExecutionAssignment]
+    if lane_assignments:
+        resolved_lanes = list(lane_assignments)
+    elif len(lane_environment_ids) > 1:
+        resolved_lanes = [
+            replace(assignment, environment_id=environment_id)
+            for environment_id in lane_environment_ids
+        ]
+    else:
+        return []
+    if len(resolved_lanes) <= 1:
         return []
     placements: list[dict[str, Any]] = []
-    for environment_id in lane_environment_ids:
-        lane_assignment = replace(assignment, environment_id=environment_id)
+    for lane_assignment in resolved_lanes:
+        environment_id = lane_assignment.environment_id
         location = _execution_location_for_assignment(
             lane_assignment,
             ssh_hosts_by_id,
@@ -359,9 +370,9 @@ def _mapped_lane_placements_for_component(
             vast_leases_by_environment=vast_leases_by_environment,
         )
         placement: dict[str, Any] = {
-            "execution_provider": assignment.provider.value,
+            "execution_provider": lane_assignment.provider.value,
             "execution_environment_id": environment_id,
-            "execution_worker_index": 0,
+            "execution_worker_index": lane_assignment.capacity_slot_index,
         }
         if location:
             placement["execution_location"] = location

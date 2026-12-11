@@ -258,3 +258,100 @@ def test_worker_failure_payload_distinguishes_non_oom_process_loss(
     assert payload["failure_kind"] == "worker_process_lost"
     assert "OOM counters did not increase" in payload["message"]
     assert "reset by peer" in payload["message"]
+
+
+def test_file_remote_session_bridge_store_survives_restart(
+    session_state_module: Any,
+    tmp_path: Path,
+) -> None:
+    """Disk-backed bridge records must survive a fresh store instance (worker restart)."""
+    import pytest
+
+    store_root = tmp_path / "session_bridges"
+    record = session_state_module.RemoteSessionBridgeRecord(
+        bridge_key="RSB_3d25e1f9d42187f0aaf2ed85ecae138e699b49b62f70e95b0f55bad682c68561",
+        node_id="911:900",
+        output_index=0,
+        producer_payload={"component_id": "911:900", "nodes": {}},
+        producer_inputs={},
+        serialized_output={"kind": "literal", "value": "ok"},
+        serialized_output_io_type="STRING",
+    )
+
+    first_store = session_state_module.FileRemoteSessionBridgeStore(store_root)
+    first_store.put_record(record)
+
+    restarted_store = session_state_module.FileRemoteSessionBridgeStore(store_root)
+    loaded = restarted_store.get_record(record.bridge_key)
+    assert loaded == record
+
+    with pytest.raises(session_state_module.RemoteSessionStateError, match="was not found"):
+        restarted_store.get_record("RSB_missing")
+
+    with pytest.raises(session_state_module.RemoteSessionStateError, match="Invalid"):
+        restarted_store.get_record("../escape")
+
+
+def test_configure_worker_runtime_stores_registers_disk_bridge_store(
+    ssh_worker_module: Any,
+    session_state_module: Any,
+    tmp_path: Path,
+) -> None:
+    """SSH worker startup should register a disk-backed session bridge store."""
+    import importlib
+
+    package_root = ssh_worker_module.__package__.rsplit(".", 1)[0]
+    cloud_runtime_context_module = importlib.import_module(
+        f"{package_root}.cloud_runtime_context"
+    )
+    try:
+        ssh_worker_module._configure_worker_runtime_stores(tmp_path)
+        store = cloud_runtime_context_module.session_bridge_store()
+        assert isinstance(store, session_state_module.FileRemoteSessionBridgeStore)
+        assert store.root == (tmp_path / "session_bridges").resolve()
+
+        record = session_state_module.RemoteSessionBridgeRecord(
+            bridge_key="RSB_worker_restart_test",
+            node_id="10",
+            output_index=0,
+            producer_payload={"component_id": "10", "nodes": {}},
+            producer_inputs={},
+        )
+        store.put_record(record)
+
+        # Simulate worker restart: re-register fresh store pointing at same storage_root.
+        ssh_worker_module._configure_worker_runtime_stores(tmp_path)
+        restarted_store = cloud_runtime_context_module.session_bridge_store()
+        assert restarted_store is not store
+        assert restarted_store.get_record("RSB_worker_restart_test") == record
+    finally:
+        cloud_runtime_context_module.clear_cloud_runtime_stores()
+
+
+def test_top_level_worker_configure_runtime_stores(tmp_path: Path) -> None:
+    """Top-level ``remote.ssh_worker`` import must configure stores without ImportError."""
+    repo_root = Path(__file__).resolve().parents[1]
+    environment = dict(os.environ)
+    environment["PYTHONPATH"] = str(repo_root)
+
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "from pathlib import Path; "
+                "import remote.ssh_worker as w; "
+                "import cloud_runtime_context as ctx; "
+                f"w._configure_worker_runtime_stores(Path({str(tmp_path)!r})); "
+                "assert ctx.session_bridge_store() is not None"
+            ),
+        ],
+        cwd=repo_root,
+        env=environment,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=True,
+        text=True,
+        timeout=15,
+    )
+    assert completed.returncode == 0

@@ -197,7 +197,7 @@ def test_sync_engine_keeps_vast_lease_active_during_r2_writeback(
             """Initialize the no-op test backend."""
 
     monkeypatch.setattr(vast_service_module, "VastRuntimeManager", FakeRuntime)
-    monkeypatch.setattr(vast_service_module, "VastSshVolumeBackend", FakeVolume)
+    monkeypatch.setattr(vast_service_module, "SshVolumeBackend", FakeVolume)
     settings = settings_module.ModalSyncSettings(
         app_name="app",
         auto_deploy=True,
@@ -430,7 +430,7 @@ def test_acquire_replaces_lease_when_worker_initialization_fails(
             status_callback(
                 "Vast SSH attempt 1 failed: Connection refused; retrying in 1.00s"
             )
-            raise vast_service_module.VastSshError(
+            raise vast_service_module.SshError(
                 "kex_exchange_identification: Connection closed by remote host"
             )
 

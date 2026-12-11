@@ -383,6 +383,55 @@ class CostAwareEnvironmentScheduler:
             )
         return min(candidates, key=lambda candidate: candidate[0])[1]
 
+    def compatible_environments(
+        self,
+        environments: Sequence[EnvironmentSchedulingState],
+        requirements: ComponentResourceRequirements,
+    ) -> list[EnvironmentSchedulingState]:
+        """Return all compatible environments ordered by preference, cost, and speed."""
+        ranked: list[tuple[tuple[Any, ...], EnvironmentSchedulingState]] = []
+        for environment in environments:
+            if self._incompatibility_reason(environment, requirements) is not None:
+                continue
+            execution_seconds = (
+                requirements.estimated_execution_seconds_by_environment.get(
+                    environment.environment_id,
+                    requirements.estimated_execution_seconds,
+                )
+            )
+            completion_seconds = max(
+                0.0,
+                environment.queue_delay_seconds
+                + environment.cold_start_seconds
+                + requirements.estimated_transfer_seconds
+                + execution_seconds,
+            )
+            predicted_cost = (
+                completion_seconds * environment.cost_usd_per_second
+                if environment.cost_usd_per_second is not None
+                else None
+            )
+            preferred_rank = self._preferred_rank(
+                environment.environment_id,
+                requirements.preferred_environment_ids,
+            )
+            unknown_cost_rank = 1 if predicted_cost is None else 0
+            cost_rank = predicted_cost if predicted_cost is not None else math.inf
+            ranked.append(
+                (
+                    (
+                        preferred_rank,
+                        unknown_cost_rank,
+                        cost_rank,
+                        completion_seconds,
+                        environment.environment_id,
+                    ),
+                    environment,
+                )
+            )
+        ranked.sort(key=lambda item: item[0])
+        return [environment for _, environment in ranked]
+
     def plan(
         self,
         *,

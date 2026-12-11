@@ -931,14 +931,29 @@ def _plan_configured_component_execution(
         or component.mapped_boundary_inputs
         or component.mapped_node_ids
     }
+    planned_lane_assignments = _plan_mapped_component_lane_assignments(
+        assignments=assignments,
+        configurations_by_id=configurations_by_id,
+        environments_by_component=environments_by_component,
+        requirements_by_component=requirements_by_component,
+        mapped_component_ids=effective_mapped_ids,
+        mapped_item_counts=mapped_item_counts,
+    )
     mapped_lane_environment_ids: dict[str, tuple[str, ...]] = {}
+    vast_leases_by_slot: dict[tuple[str, int], Any] = {}
+    colab_leases_by_slot: dict[tuple[str, int], Any] = {}
+    all_planned_assignments = list(assignments.values()) + [
+        lane_assignment
+        for lane_assignments in planned_lane_assignments.values()
+        for lane_assignment in lane_assignments
+    ]
     has_vast = any(
         assignment.provider is ExecutionProvider.VAST
-        for assignment in assignments.values()
+        for assignment in all_planned_assignments
     )
     has_colab = any(
         assignment.provider is ExecutionProvider.COLAB
-        for assignment in assignments.values()
+        for assignment in all_planned_assignments
     )
     if has_vast and has_colab:
         vast_lane_map: dict[str, tuple[str, ...]] = {}
@@ -959,6 +974,8 @@ def _plan_configured_component_execution(
                 mapped_component_ids=effective_mapped_ids,
                 mapped_item_counts=mapped_item_counts,
                 mapped_lane_environment_ids=vast_lane_map,
+                planned_lane_assignments=planned_lane_assignments,
+                acquired_leases_by_slot=vast_leases_by_slot,
             )
             colab_future = executor.submit(
                 prepare_selected_colab_capacity,
@@ -971,6 +988,8 @@ def _plan_configured_component_execution(
                 mapped_component_ids=effective_mapped_ids,
                 mapped_item_counts=mapped_item_counts,
                 mapped_lane_environment_ids=colab_lane_map,
+                planned_lane_assignments=planned_lane_assignments,
+                acquired_leases_by_slot=colab_leases_by_slot,
             )
             vast_leases = vast_future.result()
             colab_leases = colab_future.result()
@@ -988,6 +1007,8 @@ def _plan_configured_component_execution(
             mapped_component_ids=effective_mapped_ids,
             mapped_item_counts=mapped_item_counts,
             mapped_lane_environment_ids=mapped_lane_environment_ids,
+            planned_lane_assignments=planned_lane_assignments,
+            acquired_leases_by_slot=vast_leases_by_slot,
         )
         colab_leases = prepare_selected_colab_capacity(
             assignments=assignments,
@@ -999,7 +1020,16 @@ def _plan_configured_component_execution(
             mapped_component_ids=effective_mapped_ids,
             mapped_item_counts=mapped_item_counts,
             mapped_lane_environment_ids=mapped_lane_environment_ids,
+            planned_lane_assignments=planned_lane_assignments,
+            acquired_leases_by_slot=colab_leases_by_slot,
         )
+    mapped_lane_assignments = _resolve_mapped_lane_assignments(
+        assignments=assignments,
+        planned_lane_assignments=planned_lane_assignments,
+        mapped_lane_environment_ids=mapped_lane_environment_ids,
+        vast_leases_by_slot=vast_leases_by_slot,
+        colab_leases_by_slot=colab_leases_by_slot,
+    )
     if plan_callback is not None and (vast_leases or colab_leases):
         plan_callback(
             _planned_execution_assignments_payload(
@@ -1024,8 +1054,152 @@ def _plan_configured_component_execution(
         colab_service=colab_service,
         colab_leases_by_environment=colab_leases,
         mapped_lane_environment_ids_by_component=mapped_lane_environment_ids,
+        mapped_lane_assignments_by_component=mapped_lane_assignments,
         resolved_llm_profiles=dict(resolved_llm_profiles or {}),
     )
+
+
+def _lane_count_for_configuration(configuration: RemoteConfiguration) -> int:
+    """Return how many mapped worker lanes one remote configuration contributes."""
+    if isinstance(configuration, SshRemoteConfiguration):
+        return 1
+    return max(1, configuration.capacity_limit)
+
+
+def _plan_mapped_component_lane_assignments(
+    *,
+    assignments: Mapping[str, ExecutionAssignment],
+    configurations_by_id: Mapping[str, RemoteConfiguration],
+    environments_by_component: Mapping[str, Sequence[EnvironmentSchedulingState]],
+    requirements_by_component: Mapping[str, ComponentResourceRequirements],
+    mapped_component_ids: set[str] | frozenset[str],
+    mapped_item_counts: Mapping[str, int] | None = None,
+) -> dict[str, list[ExecutionAssignment]]:
+    """Expand mapped components across all compatible remote configurations."""
+    scheduler = CostAwareEnvironmentScheduler()
+    planned: dict[str, list[ExecutionAssignment]] = {}
+    for component_id in sorted(mapped_component_ids):
+        primary = assignments.get(component_id)
+        requirements = requirements_by_component.get(component_id)
+        if primary is None or requirements is None:
+            continue
+        compatible = scheduler.compatible_environments(
+            environments_by_component.get(component_id, ()),
+            requirements,
+        )
+        ordered_entries: list[tuple[EnvironmentSchedulingState, RemoteConfiguration]] = []
+        seen_config_ids: set[str] = set()
+        for env in compatible:
+            config_id = env.configuration_id
+            if config_id is None or config_id in seen_config_ids:
+                continue
+            configuration = configurations_by_id.get(config_id)
+            if configuration is None:
+                continue
+            if config_id == primary.configuration_id:
+                ordered_entries.insert(0, (env, configuration))
+            else:
+                ordered_entries.append((env, configuration))
+            seen_config_ids.add(config_id)
+        if len(ordered_entries) < 2:
+            continue
+        max_lanes: int | None = None
+        if mapped_item_counts is not None:
+            known_items = mapped_item_counts.get(component_id)
+            if known_items is not None and known_items > 0:
+                max_lanes = known_items
+        if max_lanes == 1:
+            continue
+        lanes: list[ExecutionAssignment] = []
+        for env, configuration in ordered_entries:
+            for slot_index in range(_lane_count_for_configuration(configuration)):
+                if max_lanes is not None and len(lanes) >= max_lanes:
+                    break
+                if (
+                    configuration.configuration_id == primary.configuration_id
+                    and slot_index == primary.capacity_slot_index
+                ):
+                    lanes.append(primary)
+                else:
+                    lanes.append(
+                        ExecutionAssignment(
+                            environment_id=env.environment_id,
+                            provider=env.provider,
+                            predicted_cost_usd=primary.predicted_cost_usd,
+                            predicted_completion_seconds=primary.predicted_completion_seconds,
+                            configuration_id=configuration.configuration_id,
+                            capacity_slot_index=slot_index,
+                            reasons=primary.reasons,
+                        )
+                    )
+            if max_lanes is not None and len(lanes) >= max_lanes:
+                break
+        if len(lanes) > 1:
+            planned[component_id] = lanes
+            logger.info(
+                "Distributing mapped component=%s across %d remote configuration(s) "
+                "(%d lane(s)): %s.",
+                component_id,
+                len({lane.configuration_id for lane in lanes}),
+                len(lanes),
+                [
+                    f"{lane.provider.value}:{lane.configuration_id}[{lane.capacity_slot_index}]"
+                    for lane in lanes
+                ],
+            )
+    return planned
+
+
+def _resolve_mapped_lane_assignments(
+    *,
+    assignments: Mapping[str, ExecutionAssignment],
+    planned_lane_assignments: Mapping[str, list[ExecutionAssignment]],
+    mapped_lane_environment_ids: dict[str, tuple[str, ...]],
+    vast_leases_by_slot: Mapping[tuple[str, int], Any],
+    colab_leases_by_slot: Mapping[tuple[str, int], Any],
+) -> dict[str, tuple[ExecutionAssignment, ...]]:
+    """Bind acquired Vast/Colab leases into multi-configuration lane assignments."""
+    resolved: dict[str, tuple[ExecutionAssignment, ...]] = {}
+    for component_id, planned_lanes in planned_lane_assignments.items():
+        concrete_lanes: list[ExecutionAssignment] = []
+        for lane in planned_lanes:
+            if lane.provider is ExecutionProvider.VAST and lane.configuration_id:
+                lease = vast_leases_by_slot.get(
+                    (lane.configuration_id, lane.capacity_slot_index)
+                )
+                if lease is None:
+                    continue
+                concrete_lanes.append(replace(lane, environment_id=lease.environment_id))
+            elif lane.provider is ExecutionProvider.COLAB and lane.configuration_id:
+                lease = colab_leases_by_slot.get(
+                    (lane.configuration_id, lane.capacity_slot_index)
+                )
+                if lease is None:
+                    logger.warning(
+                        "Dropping unallocated Colab lane configuration=%s slot=%d "
+                        "for mapped component=%s.",
+                        lane.configuration_id,
+                        lane.capacity_slot_index,
+                        component_id,
+                    )
+                    continue
+                concrete_lanes.append(replace(lane, environment_id=lease.environment_id))
+            else:
+                concrete_lanes.append(lane)
+        if len(concrete_lanes) > 1:
+            resolved[component_id] = tuple(concrete_lanes)
+            mapped_lane_environment_ids[component_id] = tuple(
+                lane.environment_id for lane in concrete_lanes
+            )
+    for component_id, env_ids in mapped_lane_environment_ids.items():
+        if component_id in resolved or len(env_ids) <= 1:
+            continue
+        primary = assignments[component_id]
+        resolved[component_id] = tuple(
+            replace(primary, environment_id=env_id, capacity_slot_index=index)
+            for index, env_id in enumerate(env_ids)
+        )
+    return resolved
 
 
 def _probe_configured_ssh_hosts(
@@ -1382,11 +1556,29 @@ def _selected_vast_slots(
     configurations_by_id: Mapping[str, VastRemoteConfiguration],
     mapped_component_ids: set[str] | frozenset[str] = frozenset(),
     mapped_item_counts: Mapping[str, int] | None = None,
+    planned_lane_assignments: Mapping[str, list[ExecutionAssignment]] | None = None,
 ) -> tuple[dict[tuple[str, int], list[str]], dict[str, list[tuple[str, int]]]]:
     """Group planned Vast components by configuration and capacity slot."""
     selected_slots: dict[tuple[str, int], list[str]] = defaultdict(list)
     component_slots: dict[str, list[tuple[str, int]]] = {}
     for component_id, assignment in assignments.items():
+        if planned_lane_assignments and component_id in planned_lane_assignments:
+            vast_lanes = [
+                lane
+                for lane in planned_lane_assignments[component_id]
+                if lane.provider is ExecutionProvider.VAST
+                and lane.configuration_id is not None
+            ]
+            if vast_lanes:
+                slots_for_component = [
+                    (lane.configuration_id, lane.capacity_slot_index)
+                    for lane in vast_lanes
+                    if lane.configuration_id is not None
+                ]
+                component_slots[component_id] = slots_for_component
+                for slot_key in slots_for_component:
+                    selected_slots[slot_key].append(component_id)
+            continue
         if assignment.provider is not ExecutionProvider.VAST:
             continue
         if assignment.configuration_id is None:
@@ -1433,6 +1625,8 @@ def _prepare_selected_vast_capacity(
     mapped_component_ids: set[str] | frozenset[str] = frozenset(),
     mapped_item_counts: Mapping[str, int] | None = None,
     mapped_lane_environment_ids: dict[str, tuple[str, ...]] | None = None,
+    planned_lane_assignments: Mapping[str, list[ExecutionAssignment]] | None = None,
+    acquired_leases_by_slot: dict[tuple[str, int], Any] | None = None,
 ) -> dict[str, Any]:
     """Acquire only Vast slots selected by the completed provider-neutral plan."""
     configurations_by_id = {
@@ -1445,6 +1639,7 @@ def _prepare_selected_vast_capacity(
         configurations_by_id=configurations_by_id,
         mapped_component_ids=mapped_component_ids,
         mapped_item_counts=mapped_item_counts,
+        planned_lane_assignments=planned_lane_assignments,
     )
     if not selected_slots:
         return {}
@@ -1552,7 +1747,9 @@ def _prepare_selected_vast_capacity(
         primary_component_ids = [
             component_id
             for component_id in component_ids
-            if assignments[component_id].capacity_slot_index == slot_index
+            if assignments[component_id].provider is ExecutionProvider.VAST
+            and assignments[component_id].configuration_id == configuration_id
+            and assignments[component_id].capacity_slot_index == slot_index
         ]
         if primary_component_ids:
             cost_share = quote.predicted_incremental_cost_usd / len(primary_component_ids)
@@ -1568,9 +1765,14 @@ def _prepare_selected_vast_capacity(
                         f"Vast capacity slot {slot_index}",
                     ),
                 )
+    if acquired_leases_by_slot is not None:
+        acquired_leases_by_slot.update(leases_by_slot)
     if mapped_lane_environment_ids is not None:
         for component_id, slots in component_slots.items():
-            if len(slots) > 1:
+            if (
+                assignments[component_id].provider is ExecutionProvider.VAST
+                and len(slots) > 1
+            ):
                 mapped_lane_environment_ids[component_id] = tuple(
                     leases_by_slot[slot_key].environment_id for slot_key in slots
                 )
