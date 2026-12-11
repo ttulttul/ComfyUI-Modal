@@ -32,6 +32,7 @@ if __package__:
         validate_remote_component_transport_compatibility,
     )
     from .execution_assignment_runtime import (
+        _colab_provider_metadata,
         _configured_provider_metadata,
         _ensure_remote_sync_backend,
         _execution_location_for_assignment,
@@ -106,6 +107,7 @@ else:  # pragma: no cover - flat import inside the Modal container.
         validate_remote_component_transport_compatibility,
     )
     from execution_assignment_runtime import (
+        _colab_provider_metadata,
         _configured_provider_metadata,
         _ensure_remote_sync_backend,
         _execution_location_for_assignment,
@@ -1028,13 +1030,13 @@ def _prepare_rewrite_assets_deferred(
                     engine = state.colab_service.sync_engine(lease)
                     engine.cancellation_check = cancellation_check
                     lock = threading.Lock()
-                    execution_location = lease.display_name or lease.environment_id
-                    provider_metadata = {
-                        "colab_session_name": lease.session_name,
-                        "colab_runtime_key": lease.runtime_key,
-                        "colab_gpu_type": lease.gpu_type,
-                        "colab_torch_source": lease.torch_source.value,
-                    }
+                    configuration = (
+                        state.execution_plan.configurations_by_id.get(lease.profile_id)
+                        if state.execution_plan is not None
+                        else None
+                    )
+                    execution_location = lease.profile_name or lease.environment_id
+                    provider_metadata = _colab_provider_metadata(lease, configuration)
                 else:
                     raise ModalPromptValidationError(
                         f"Unsupported deferred capacity provider {provider!r}."
