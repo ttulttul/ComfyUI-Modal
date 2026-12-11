@@ -435,8 +435,9 @@ class _FakeSyncEngine:
             uploaded=False,
         )
 
-    def create_request_asset_cache(self, _inputs: Any) -> dict[str, Any]:
-        """Return an empty request asset cache."""
+    def create_request_asset_cache(self, inputs: Any) -> dict[str, Any]:
+        """Consume the input generator (matching real sync_engine) and return empty cache."""
+        list(inputs)
         return {}
 
 
@@ -471,12 +472,14 @@ def test_rewrite_prompt_returns_on_first_ready_environment(
     prompt = {
         "1": {"class_type": "DummyRemote", "inputs": {"text": "alpha"}},
         "2": {"class_type": "DummyRemote", "inputs": {"text": "beta"}},
+        "3": {"class_type": "DummyRemote", "inputs": {"text": ["2", 0]}},
     }
     settings = replace(settings_module.get_settings(), sync_custom_nodes=True)
     workflow = {
         "nodes": [
             {"id": 1, "type": "DummyRemote", "properties": {settings.marker_property: True}},
             {"id": 2, "type": "DummyRemote", "properties": {settings.marker_property: True}},
+            {"id": 3, "type": "DummyRemote", "properties": {settings.marker_property: True}},
         ]
     }
     assignments = {
@@ -497,7 +500,16 @@ def test_rewrite_prompt_returns_on_first_ready_environment(
     monkeypatch.setattr(
         prompt_interception_module,
         "_plan_component_execution",
-        lambda **_kwargs: ComponentExecutionPlan(assignments=assignments),
+        lambda *, components, **_kwargs: ComponentExecutionPlan(
+            assignments={
+                component.representative_node_id: (
+                    assignments["1"]
+                    if component.representative_node_id == "1"
+                    else assignments["2"]
+                )
+                for component in components
+            }
+        ),
     )
     monkeypatch.setattr(
         prompt_interception_module,

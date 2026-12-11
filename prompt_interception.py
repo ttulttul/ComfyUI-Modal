@@ -981,6 +981,7 @@ def _prepare_rewrite_assets_deferred(
     )
     locks_by_engine: dict[int, threading.Lock] = {}
     synchronized_folders = _workflow_synchronized_folders(state)
+    prompt_snapshot = copy.deepcopy(state.rewritten_prompt)
     prompt_id = (
         str(state.extra_data.get("prompt_id"))
         if isinstance(state.extra_data, Mapping) and state.extra_data.get("prompt_id")
@@ -1000,7 +1001,7 @@ def _prepare_rewrite_assets_deferred(
                     components=env_components,
                     sync_engine=engine,
                     engine_lock=lock,
-                    rewritten_prompt=state.rewritten_prompt,
+                    rewritten_prompt=prompt_snapshot,
                     sync_custom_nodes=state.settings.sync_custom_nodes,
                     completion_message=_asset_preparation_completion_message(provider),
                     status_callback=status_callback,
