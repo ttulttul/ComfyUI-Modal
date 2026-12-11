@@ -1263,6 +1263,13 @@ def _probe_configured_ssh_hosts(
     ]
     if not ssh_configurations:
         return {}
+    from .remote_fixtures import fixture_ssh_host_for_configuration, use_remote_fixtures
+
+    if use_remote_fixtures():
+        return {
+            configuration.configuration_id: fixture_ssh_host_for_configuration(configuration)
+            for configuration in ssh_configurations
+        }
     with ThreadPoolExecutor(max_workers=min(8, len(ssh_configurations))) as executor:
         probed_hosts = {
             configuration.configuration_id: future.result()

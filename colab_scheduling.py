@@ -52,6 +52,10 @@ def configured_colab_service(
         for configuration in configuration_set.capacity_configurations
     ):
         return None, None
+    from .remote_fixtures import FixtureColabService, use_remote_fixtures
+
+    if use_remote_fixtures():
+        return FixtureColabService(), None  # type: ignore[return-value]
     try:
         return (
             ColabService.from_environment(

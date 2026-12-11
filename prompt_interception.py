@@ -775,6 +775,24 @@ def _sync_engine_for_assignment(
     cancellation_check: Callable[[], bool] | None,
 ) -> ModalAssetSyncEngine:
     """Return the provider-specific sync engine for one assignment."""
+    from .remote_fixtures import (
+        FixtureAssetSyncEngine,
+        RemoteFixtureConfig,
+        use_remote_fixtures,
+    )
+
+    if use_remote_fixtures():
+        fixture_config = RemoteFixtureConfig.from_environment()
+        delay = (
+            fixture_config.modal_sync_delay
+            if assignment.provider is ExecutionProvider.MODAL
+            else fixture_config.ssh_sync_delay
+        )
+        return FixtureAssetSyncEngine(
+            environment_id=assignment.environment_id,
+            sync_delay_seconds=delay,
+            cancellation_check=cancellation_check,
+        )  # type: ignore[return-value]
     if assignment.provider is ExecutionProvider.MODAL:
         _ensure_remote_sync_backend(state.settings, state.sync_engine)
         return state.sync_engine

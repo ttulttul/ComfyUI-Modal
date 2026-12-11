@@ -173,6 +173,10 @@ class RemoteExecutorRouterClient:
 
     def _client_for_payload(self, payload: Mapping[str, Any]) -> RemoteExecutorClient:
         """Instantiate the provider client selected by one planned payload."""
+        from .remote_fixtures import FixtureRemoteExecutorClient, use_remote_fixtures
+
+        if use_remote_fixtures():
+            return FixtureRemoteExecutorClient()
         provider = str(payload.get("execution_provider") or "modal").strip().lower()
         if provider == "modal":
             return ModalRemoteExecutorClient()
