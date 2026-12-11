@@ -72,6 +72,12 @@ class ModalRemoteExecutorClient:
         return deserialize_node_outputs(response)
 
 
+def _has_multiple_mapped_lanes(payload: Mapping[str, Any]) -> bool:
+    """Return whether one payload fans out across multiple mapped lane placements."""
+    raw = payload.get("mapped_lane_placements")
+    return isinstance(raw, list) and len(raw) > 1
+
+
 class RemoteExecutorRouterClient:
     """Route one proxy payload to its selected execution provider."""
 
@@ -81,7 +87,11 @@ class RemoteExecutorRouterClient:
         kwargs: Mapping[str, Any],
     ) -> Sequence[Any]:
         """Execute one payload through Modal or an assigned SSH Docker host."""
-        resolved_payload = _resolve_deferred_payload(payload)
+        resolved_payload = (
+            payload
+            if _has_multiple_mapped_lanes(payload)
+            else _resolve_deferred_payload(payload)
+        )
         client = self._client_for_payload(resolved_payload)
         started_at = time.monotonic()
         if _requires_provider_mapped_fan_out(client, resolved_payload, kwargs):
@@ -97,6 +107,7 @@ class RemoteExecutorRouterClient:
                 )
             )
         else:
+            resolved_payload = _resolve_deferred_payload(resolved_payload)
             result = client.execute_payload(resolved_payload, kwargs)
         self._record_success(resolved_payload, time.monotonic() - started_at)
         return result
@@ -107,7 +118,11 @@ class RemoteExecutorRouterClient:
         kwargs: Mapping[str, Any],
     ) -> Sequence[Any]:
         """Execute one payload asynchronously through its selected provider."""
-        resolved_payload = await _resolve_deferred_payload_async(payload)
+        resolved_payload = (
+            payload
+            if _has_multiple_mapped_lanes(payload)
+            else await _resolve_deferred_payload_async(payload)
+        )
         client = self._client_for_payload(resolved_payload)
         started_at = time.monotonic()
         if _requires_provider_mapped_fan_out(client, resolved_payload, kwargs):
@@ -119,6 +134,7 @@ class RemoteExecutorRouterClient:
                 self._client_for_payload, resolved_payload, kwargs
             )
         else:
+            resolved_payload = await _resolve_deferred_payload_async(resolved_payload)
             result = await _execute_client_payload_async(
                 client, resolved_payload, kwargs
             )

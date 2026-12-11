@@ -811,6 +811,11 @@ def _build_environment_sync_engines(
     cancellation_check: Callable[[], bool] | None,
 ) -> None:
     """Build one asset synchronization engine per selected environment."""
+    deferred_acquirers = (
+        state.execution_plan.deferred_environment_acquirers
+        if state.execution_plan is not None
+        else {}
+    )
     lane_assignment_map = (
         state.execution_plan.mapped_lane_assignments_by_component
         if state.execution_plan is not None
@@ -825,7 +830,10 @@ def _build_environment_sync_engines(
         lane_assignments = lane_assignment_map.get(component_id)
         if lane_assignments:
             for lane_assignment in lane_assignments:
-                if lane_assignment.environment_id in state.sync_engines:
+                if (
+                    lane_assignment.environment_id in state.sync_engines
+                    or lane_assignment.environment_id in deferred_acquirers
+                ):
                     continue
                 state.sync_engines[lane_assignment.environment_id] = (
                     _sync_engine_for_assignment(
@@ -835,7 +843,10 @@ def _build_environment_sync_engines(
             continue
         lane_environment_ids = lane_map.get(component_id) or (assignment.environment_id,)
         for environment_id in lane_environment_ids:
-            if environment_id in state.sync_engines:
+            if (
+                environment_id in state.sync_engines
+                or environment_id in deferred_acquirers
+            ):
                 continue
             lane_assignment = (
                 assignment
@@ -974,12 +985,19 @@ def _prepare_rewrite_assets_deferred(
     *,
     status_callback: SetupStatusCallback | None,
     environment_status_callback: EnvironmentSetupStatusCallback | None,
+    cancellation_check: Callable[[], bool] | None = None,
 ) -> None:
-    """Start per-environment asset prep in the background and return on first ready."""
+    """Start per-environment capacity + asset prep in the background and return on first ready."""
     components_by_environment, providers_by_environment = (
         _environment_components_and_providers(state)
     )
+    deferred_acquirers = (
+        state.execution_plan.deferred_environment_acquirers
+        if state.execution_plan is not None
+        else {}
+    )
     locks_by_engine: dict[int, threading.Lock] = {}
+    lease_state_lock = threading.Lock()
     synchronized_folders = _workflow_synchronized_folders(state)
     prompt_snapshot = copy.deepcopy(state.rewritten_prompt)
     prompt_id = (
@@ -990,14 +1008,43 @@ def _prepare_rewrite_assets_deferred(
 
     def _make_preparer(environment_id: str) -> Callable[[], PreparedEnvironmentState]:
         provider = providers_by_environment[environment_id]
-        engine = state.sync_engines[environment_id]
-        lock = locks_by_engine.setdefault(id(engine), threading.Lock())
         env_components = list(components_by_environment[environment_id])
+        acquirer = deferred_acquirers.get(environment_id)
 
         def _prepare_one() -> PreparedEnvironmentState:
+            resolved_env_id = environment_id
+            execution_location: str | None = None
+            provider_metadata: dict[str, Any] = {}
+            if acquirer is not None:
+                lease = acquirer()
+                resolved_env_id = lease.environment_id
+                if provider is ExecutionProvider.COLAB:
+                    if state.colab_service is None:
+                        raise ModalPromptValidationError(
+                            "Google Colab assignment has no active controller service."
+                        )
+                    with lease_state_lock:
+                        state.colab_leases[lease.environment_id] = lease
+                    engine = state.colab_service.sync_engine(lease)
+                    engine.cancellation_check = cancellation_check
+                    lock = threading.Lock()
+                    execution_location = lease.display_name or lease.environment_id
+                    provider_metadata = {
+                        "colab_session_name": lease.session_name,
+                        "colab_runtime_key": lease.runtime_key,
+                        "colab_gpu_type": lease.gpu_type,
+                        "colab_torch_source": lease.torch_source.value,
+                    }
+                else:
+                    raise ModalPromptValidationError(
+                        f"Unsupported deferred capacity provider {provider!r}."
+                    )
+            else:
+                engine = state.sync_engines[environment_id]
+                lock = locks_by_engine.setdefault(id(engine), threading.Lock())
             try:
                 preparation = _prepare_environment_assets(
-                    environment_id=environment_id,
+                    environment_id=resolved_env_id,
                     components=env_components,
                     sync_engine=engine,
                     engine_lock=lock,
@@ -1011,11 +1058,18 @@ def _prepare_rewrite_assets_deferred(
                 )
             except R2CacheError as exc:
                 raise ModalPromptValidationError(str(exc)) from exc
-            return _prepared_state_from_assets(
-                environment_id=environment_id,
+            prepared = _prepared_state_from_assets(
+                environment_id=resolved_env_id,
                 provider=provider,
                 preparation=preparation,
             )
+            if execution_location is not None or provider_metadata:
+                return replace(
+                    prepared,
+                    execution_location=execution_location,
+                    provider_metadata=provider_metadata,
+                )
+            return prepared
 
         return _prepare_one
 
@@ -1108,15 +1162,23 @@ def _prepare_rewrite_assets(
     status_callback: SetupStatusCallback | None,
     environment_status_callback: EnvironmentSetupStatusCallback | None,
     defer_multi_environment_readiness: bool = True,
+    cancellation_check: Callable[[], bool] | None = None,
 ) -> None:
     """Prepare all environment assets and record their component-scoped results."""
     if status_callback is not None:
         status_callback("Preparing assets for remote execution", None, None)
-    if defer_multi_environment_readiness and len(state.sync_engines) > 1:
+    deferred_acquirers = (
+        state.execution_plan.deferred_environment_acquirers
+        if state.execution_plan is not None
+        else {}
+    )
+    total_environments = len(state.sync_engines) + len(deferred_acquirers)
+    if (defer_multi_environment_readiness and total_environments > 1) or deferred_acquirers:
         _prepare_rewrite_assets_deferred(
             state,
             status_callback=status_callback,
             environment_status_callback=environment_status_callback,
+            cancellation_check=cancellation_check,
         )
         return
     try:
@@ -1598,6 +1660,7 @@ def rewrite_prompt_for_modal(
         status_callback=status_callback,
         environment_status_callback=environment_status_callback,
         defer_multi_environment_readiness=defer_multi_environment_readiness,
+        cancellation_check=cancellation_check,
     )
     _resolve_modal_volume_reload(state)
     _rewrite_remote_components(state)

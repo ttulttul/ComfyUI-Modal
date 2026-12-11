@@ -578,3 +578,106 @@ def test_rewrite_prompt_returns_on_first_ready_environment(
     assert DEFERRED_READINESS_TOKEN_KEY not in client.calls[1]
     assert client.calls[1]["subgraph_prompt"]["2"]["synced_by"] == "slow"
     assert client.calls[1]["custom_nodes_bundle"]["remote_path"] == "/remote/slow.tar"
+
+
+def test_mapped_lane_dynamic_joining_runs_ready_lane_immediately_and_tolerates_slow_lane_failure(
+    environment_readiness_module: Any,
+    execution_environments_module: Any,
+    mapped_execution_module: Any,
+    serialization_module: Any,
+    env_gates: _ControlledEnvGates,
+) -> None:
+    """Ready mapped lane starts items immediately; a failing slow lane does not abort work."""
+    PreparedEnvironmentState = environment_readiness_module.PreparedEnvironmentState
+    PromptEnvironmentReadiness = environment_readiness_module.PromptEnvironmentReadiness
+    DEFERRED_READINESS_TOKEN_KEY = environment_readiness_module.DEFERRED_READINESS_TOKEN_KEY
+    ExecutionProvider = execution_environments_module.ExecutionProvider
+
+    def prepare_fast() -> Any:
+        return PreparedEnvironmentState(
+            environment_id="ssh:lambda",
+            provider=ExecutionProvider.SSH_DOCKER,
+            execution_location="lambda",
+        )
+
+    def prepare_slow_fail() -> Any:
+        assert env_gates.release_slow.wait(timeout=5.0)
+        raise RuntimeError("Colab refused slot")
+
+    readiness = PromptEnvironmentReadiness.start(
+        {"ssh:lambda": prepare_fast, "colab:cfg:slot-0": prepare_slow_fail},
+        prompt_id="prompt-mapped-dynamic",
+    )
+    readiness.wait_for_first_ready(timeout=5.0)
+    token = environment_readiness_module.register_prompt_readiness(readiness)
+
+    executed_envs: list[str] = []
+
+    async def fake_invoker(phase_payload: dict[str, Any], phase_inputs: bytes) -> bytes:
+        env_id = str(phase_payload.get("execution_environment_id"))
+        executed_envs.append(env_id)
+        if len(executed_envs) == 1:
+            # Release the failing slow lane only after the ready lane has already started work.
+            env_gates.release_slow.set()
+        inputs = serialization_module.deserialize_node_inputs(phase_inputs)
+        return serialization_module.serialize_node_outputs((f"out:{inputs['x']}",))
+
+    payload = {
+        "payload_kind": "subgraph",
+        "component_id": "10",
+        "execution_provider": "ssh_docker",
+        "execution_environment_id": "ssh:lambda",
+        "component_node_ids": ["10"],
+        "subgraph_prompt": {
+            "10": {"class_type": "Dummy", "inputs": {"x": "a"}},
+        },
+        "boundary_inputs": [
+            {
+                "proxy_input_name": "x",
+                "io_type": "STRING",
+                "targets": [{"node_id": "10", "input_name": "x"}],
+            }
+        ],
+        "boundary_outputs": [
+            {
+                "node_id": "10",
+                "output_index": 0,
+                "io_type": "STRING",
+                "is_list": False,
+            }
+        ],
+        "execute_node_ids": ["10"],
+        "mapped_node_ids": ["10"],
+        "mapped_boundary_inputs": [
+            {
+                "proxy_input_name": "x",
+                "io_type": "STRING",
+                "label": "x",
+                "marker_node_id": "9",
+            }
+        ],
+        "mapped_lane_placements": [
+            {
+                "execution_provider": "ssh_docker",
+                "execution_environment_id": "ssh:lambda",
+            },
+            {
+                "execution_provider": "colab",
+                "execution_environment_id": "colab:cfg:slot-0",
+                DEFERRED_READINESS_TOKEN_KEY: token,
+            },
+        ],
+    }
+
+    kwargs_bytes = serialization_module.serialize_node_inputs({"x": ["a", "b", "c"]})
+    response_bytes = asyncio.run(
+        mapped_execution_module._invoke_implicitly_mapped_subgraph_async(
+            payload,
+            kwargs_bytes,
+            invoker=fake_invoker,
+        )
+    )
+    outputs = serialization_module.deserialize_node_outputs(response_bytes)
+    assert outputs[0] == ["out:a", "out:b", "out:c"]
+    assert executed_envs == ["ssh:lambda", "ssh:lambda", "ssh:lambda"]
+
