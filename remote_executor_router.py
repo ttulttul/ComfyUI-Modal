@@ -10,6 +10,11 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Protocol
 
 if __package__:
+    from .environment_readiness import (
+        DEFERRED_READINESS_TOKEN_KEY,
+        apply_prepared_environment_to_payload,
+        get_prompt_readiness,
+    )
     from .serialization import (
         deserialize_node_inputs,
         deserialize_node_outputs,
@@ -17,6 +22,11 @@ if __package__:
         serialize_node_outputs,
     )
 else:  # pragma: no cover - flat import inside the Modal container.
+    from environment_readiness import (
+        DEFERRED_READINESS_TOKEN_KEY,
+        apply_prepared_environment_to_payload,
+        get_prompt_readiness,
+    )
     from serialization import (
         deserialize_node_inputs,
         deserialize_node_outputs,
@@ -71,15 +81,20 @@ class RemoteExecutorRouterClient:
         kwargs: Mapping[str, Any],
     ) -> Sequence[Any]:
         """Execute one payload through Modal or an assigned SSH Docker host."""
-        client = self._client_for_payload(payload)
+        resolved_payload = _resolve_deferred_payload(payload)
+        client = self._client_for_payload(resolved_payload)
         started_at = time.monotonic()
-        if _requires_provider_mapped_fan_out(client, payload, kwargs):
-            result = asyncio.run(_execute_provider_mapped_fan_out(client, payload, kwargs))
-        elif _replica_lane_placements(payload):
-            result = asyncio.run(_execute_on_every_lane_runtime(client, payload, kwargs))
+        if _requires_provider_mapped_fan_out(client, resolved_payload, kwargs):
+            result = asyncio.run(
+                _execute_provider_mapped_fan_out(client, resolved_payload, kwargs)
+            )
+        elif _replica_lane_placements(resolved_payload):
+            result = asyncio.run(
+                _execute_on_every_lane_runtime(client, resolved_payload, kwargs)
+            )
         else:
-            result = client.execute_payload(payload, kwargs)
-        self._record_success(payload, time.monotonic() - started_at)
+            result = client.execute_payload(resolved_payload, kwargs)
+        self._record_success(resolved_payload, time.monotonic() - started_at)
         return result
 
     async def execute_payload_async(
@@ -88,15 +103,22 @@ class RemoteExecutorRouterClient:
         kwargs: Mapping[str, Any],
     ) -> Sequence[Any]:
         """Execute one payload asynchronously through its selected provider."""
-        client = self._client_for_payload(payload)
+        resolved_payload = await _resolve_deferred_payload_async(payload)
+        client = self._client_for_payload(resolved_payload)
         started_at = time.monotonic()
-        if _requires_provider_mapped_fan_out(client, payload, kwargs):
-            result = await _execute_provider_mapped_fan_out(client, payload, kwargs)
-        elif _replica_lane_placements(payload):
-            result = await _execute_on_every_lane_runtime(client, payload, kwargs)
+        if _requires_provider_mapped_fan_out(client, resolved_payload, kwargs):
+            result = await _execute_provider_mapped_fan_out(
+                client, resolved_payload, kwargs
+            )
+        elif _replica_lane_placements(resolved_payload):
+            result = await _execute_on_every_lane_runtime(
+                client, resolved_payload, kwargs
+            )
         else:
-            result = await _execute_client_payload_async(client, payload, kwargs)
-        self._record_success(payload, time.monotonic() - started_at)
+            result = await _execute_client_payload_async(
+                client, resolved_payload, kwargs
+            )
+        self._record_success(resolved_payload, time.monotonic() - started_at)
         return result
 
     def _record_success(
@@ -295,13 +317,64 @@ async def _execute_client_payload_async(
     kwargs: Mapping[str, Any],
 ) -> Sequence[Any]:
     """Execute one payload on a client, adapting synchronous clients to a thread."""
+    resolved_payload = await _resolve_deferred_payload_async(payload)
     execute_async = getattr(client, "execute_payload_async", None)
     if callable(execute_async):
-        result = execute_async(payload, kwargs)
+        result = execute_async(resolved_payload, kwargs)
         if inspect.isawaitable(result):
             result = await result
         return result
-    return await asyncio.to_thread(client.execute_payload, payload, kwargs)
+    return await asyncio.to_thread(client.execute_payload, resolved_payload, kwargs)
+
+
+def _resolve_deferred_payload(payload: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Wait for deferred environment readiness when one payload is still pending."""
+    token = payload.get(DEFERRED_READINESS_TOKEN_KEY)
+    if not isinstance(token, str) or not token:
+        return payload
+    readiness = get_prompt_readiness(token)
+    if readiness is None:
+        raise RuntimeError(
+            f"Deferred remote environment readiness token {token!r} is no longer active."
+        )
+    environment_id = str(payload.get("execution_environment_id") or "").strip()
+    if not environment_id:
+        raise RuntimeError(
+            "Deferred remote payload is missing execution_environment_id."
+        )
+    logger.info(
+        "Waiting for deferred environment readiness environment=%s component=%s.",
+        environment_id,
+        payload.get("component_id"),
+    )
+    prepared = readiness.wait_for_environment(environment_id)
+    return apply_prepared_environment_to_payload(payload, prepared)
+
+
+async def _resolve_deferred_payload_async(
+    payload: Mapping[str, Any],
+) -> Mapping[str, Any]:
+    """Await deferred environment readiness without blocking the event loop."""
+    token = payload.get(DEFERRED_READINESS_TOKEN_KEY)
+    if not isinstance(token, str) or not token:
+        return payload
+    readiness = get_prompt_readiness(token)
+    if readiness is None:
+        raise RuntimeError(
+            f"Deferred remote environment readiness token {token!r} is no longer active."
+        )
+    environment_id = str(payload.get("execution_environment_id") or "").strip()
+    if not environment_id:
+        raise RuntimeError(
+            "Deferred remote payload is missing execution_environment_id."
+        )
+    logger.info(
+        "Awaiting deferred environment readiness environment=%s component=%s.",
+        environment_id,
+        payload.get("component_id"),
+    )
+    prepared = await readiness.wait_for_environment_async(environment_id)
+    return apply_prepared_environment_to_payload(payload, prepared)
 
 
 _REMOTE_EXECUTOR_CLIENT_FACTORY: Callable[[], RemoteExecutorClient] = RemoteExecutorRouterClient

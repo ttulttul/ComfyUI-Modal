@@ -42,6 +42,7 @@
 !/comfyui_modal_sync_cloud.py
 !/component_planning.py
 !/durable_state.py
+!/environment_readiness.py
 !/execution_environments.py
 !/execution_assignment_runtime.py
 !/execution_history.py

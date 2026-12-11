@@ -450,6 +450,12 @@ def execution_assignment_runtime_module(extension_package: object) -> object:
 
 
 @pytest.fixture(scope="session")
+def environment_readiness_module(extension_package: object) -> object:
+    """Return deferred per-environment readiness tracking helpers."""
+    return importlib.import_module(f"{PACKAGE_NAME}.environment_readiness")
+
+
+@pytest.fixture(scope="session")
 def execution_plan_reporting_module(extension_package: object) -> object:
     """Return credential-safe execution plan reporting helpers."""
     return importlib.import_module(f"{PACKAGE_NAME}.execution_plan_reporting")

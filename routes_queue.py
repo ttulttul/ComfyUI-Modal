@@ -442,6 +442,9 @@ async def _handle_modal_queue_prompt(
             _clear_remote_preparation(prompt_server, state.preparation_prompt_id)
         if state.r2_writeback_prompt_id is not None and not state.prompt_queued:
             finish_r2_writeback_prompt(state.r2_writeback_prompt_id)
+            from .environment_readiness import cancel_prompt_readiness
+
+            cancel_prompt_readiness(state.r2_writeback_prompt_id)
 
 
 def register_queue_routes(prompt_server: Any, ctx: RouteContext) -> None:

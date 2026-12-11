@@ -12,10 +12,12 @@ from typing import Any, Callable, Iterable, Mapping
 from aiohttp import web
 
 if __package__:
+    from .environment_readiness import cancel_prompt_readiness, finish_prompt_readiness
     from .execution_environments import ExecutionProvider
     from .prompt_diagnostics import _log_modal_rewritten_prompt_diagnostics
     from .sync_engine import finish_r2_writeback_prompt
 else:  # pragma: no cover - flat import inside the Modal container.
+    from environment_readiness import cancel_prompt_readiness, finish_prompt_readiness
     from execution_environments import ExecutionProvider
     from prompt_diagnostics import _log_modal_rewritten_prompt_diagnostics
     from sync_engine import finish_r2_writeback_prompt
@@ -287,6 +289,7 @@ def _install_modal_interrupt_queue_bridge(prompt_server: Any) -> None:
                 if prompt_id is not None:
                     _stop_prompt_local_gap_keepalives(prompt_id)
                     finish_r2_writeback_prompt(prompt_id)
+                    finish_prompt_readiness(prompt_id)
 
         setattr(prompt_queue, "task_done", remote_task_done)
 
@@ -303,6 +306,7 @@ def _install_modal_interrupt_queue_bridge(prompt_server: Any) -> None:
             finally:
                 for queued_prompt_id in _queue_item_prompt_ids(queued_items):
                     finish_r2_writeback_prompt(queued_prompt_id)
+                    cancel_prompt_readiness(queued_prompt_id)
 
         setattr(prompt_queue, "wipe_queue", remote_wipe_queue)
 
@@ -320,6 +324,7 @@ def _install_modal_interrupt_queue_bridge(prompt_server: Any) -> None:
                 after_prompt_ids = _queue_item_prompt_ids(queued)
                 for removed_prompt_id in before_prompt_ids - after_prompt_ids:
                     finish_r2_writeback_prompt(removed_prompt_id)
+                    cancel_prompt_readiness(removed_prompt_id)
             return result
 
         setattr(prompt_queue, "delete_queue_item", remote_delete_queue_item)

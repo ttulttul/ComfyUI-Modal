@@ -242,6 +242,9 @@ def abandon_modal_workflow_execution_prompt(prompt_id: str | None, reason: str) 
         return
 
     _clear_parallel_dispatch_events(normalized_prompt_id)
+    from .environment_readiness import cancel_prompt_readiness
+
+    cancel_prompt_readiness(normalized_prompt_id)
 
     global _MODAL_WORKFLOW_ACTIVE_PROMPT_ID
     global _MODAL_WORKFLOW_ACTIVE_REMOTE_CALLS

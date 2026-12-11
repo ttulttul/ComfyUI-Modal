@@ -16,6 +16,12 @@ from typing import Any, Callable, Mapping, Sequence
 import uuid
 
 if __package__:
+    from .environment_readiness import (
+        DEFERRED_READINESS_TOKEN_KEY,
+        PreparedEnvironmentState,
+        PromptEnvironmentReadiness,
+        register_prompt_readiness,
+    )
     from .modal_map_channels import resolve_modal_map_channels
     from .component_planning import (
         _build_component_plans,
@@ -455,6 +461,8 @@ class _PromptRewriteState:
         str, tuple[SynchronizedFile, ...]
     ] = field(default_factory=dict)
     mapped_proxy_component_ids: set[str] = field(default_factory=set)
+    readiness: PromptEnvironmentReadiness | None = None
+    pending_environment_ids: set[str] = field(default_factory=set)
 
 
 def _analyze_remote_components(
@@ -851,15 +859,218 @@ def _workflow_synchronized_folders(state: _PromptRewriteState) -> tuple[str, ...
     )
 
 
-def _prepare_rewrite_assets(
+def _environment_components_and_providers(
+    state: _PromptRewriteState,
+) -> tuple[dict[str, list[RemoteComponentPlan]], dict[str, ExecutionProvider]]:
+    """Group components and providers by target environment ID."""
+    components_by_environment: dict[str, list[RemoteComponentPlan]] = {
+        environment_id: [] for environment_id in state.sync_engines
+    }
+    providers_by_environment: dict[str, ExecutionProvider] = {}
+    lane_map = (
+        state.execution_plan.mapped_lane_environment_ids_by_component
+        if state.execution_plan is not None
+        else {}
+    )
+    for component in state.components:
+        component_id = component.representative_node_id
+        assignment = state.assignments[component_id]
+        target_environments = list(lane_map.get(component_id) or (assignment.environment_id,))
+        for environment_id in target_environments:
+            components_by_environment.setdefault(environment_id, []).append(component)
+            providers_by_environment[environment_id] = assignment.provider
+    return components_by_environment, providers_by_environment
+
+
+def _prepared_state_from_assets(
+    *,
+    environment_id: str,
+    provider: ExecutionProvider,
+    preparation: _EnvironmentAssetPreparationResult,
+) -> PreparedEnvironmentState:
+    """Convert one environment's asset preparation result into a PreparedEnvironmentState."""
+    uploaded_by_component: dict[str, list[str]] = {}
+    requires_reload = False
+    if provider is ExecutionProvider.MODAL:
+        sync_folder_uploads = set(uploaded_synchronized_paths(preparation.synchronized_files))
+        for component_id, component_prompt in preparation.component_prompts.items():
+            uploaded = sorted(
+                set(
+                    _component_uploaded_volume_paths(
+                        component_prompt=component_prompt,
+                        synced_assets=preparation.assets_by_component_id.get(component_id, []),
+                        custom_nodes_bundle=preparation.custom_nodes_bundle,
+                    )
+                )
+                | sync_folder_uploads
+            )
+            uploaded_by_component[component_id] = uploaded
+            if uploaded:
+                requires_reload = True
+        if preparation.custom_nodes_bundle is not None and preparation.custom_nodes_bundle.uploaded:
+            requires_reload = True
+    return PreparedEnvironmentState(
+        environment_id=environment_id,
+        provider=provider,
+        custom_nodes_bundle=preparation.custom_nodes_bundle,
+        synchronized_files=preparation.synchronized_files,
+        component_prompts=preparation.component_prompts,
+        assets_by_component_id=preparation.assets_by_component_id,
+        requires_volume_reload=requires_reload,
+        volume_reload_marker=uuid.uuid4().hex if requires_reload else None,
+        uploaded_volume_paths_by_component_id=uploaded_by_component,
+    )
+
+
+def _prepare_rewrite_assets_deferred(
     state: _PromptRewriteState,
     *,
     status_callback: SetupStatusCallback | None,
     environment_status_callback: EnvironmentSetupStatusCallback | None,
 ) -> None:
+    """Start per-environment asset prep in the background and return on first ready."""
+    components_by_environment, providers_by_environment = (
+        _environment_components_and_providers(state)
+    )
+    locks_by_engine: dict[int, threading.Lock] = {}
+    synchronized_folders = _workflow_synchronized_folders(state)
+    prompt_id = (
+        str(state.extra_data.get("prompt_id"))
+        if isinstance(state.extra_data, Mapping) and state.extra_data.get("prompt_id")
+        else None
+    )
+
+    def _make_preparer(environment_id: str) -> Callable[[], PreparedEnvironmentState]:
+        provider = providers_by_environment[environment_id]
+        engine = state.sync_engines[environment_id]
+        lock = locks_by_engine.setdefault(id(engine), threading.Lock())
+        env_components = list(components_by_environment[environment_id])
+
+        def _prepare_one() -> PreparedEnvironmentState:
+            try:
+                preparation = _prepare_environment_assets(
+                    environment_id=environment_id,
+                    components=env_components,
+                    sync_engine=engine,
+                    engine_lock=lock,
+                    rewritten_prompt=state.rewritten_prompt,
+                    sync_custom_nodes=state.settings.sync_custom_nodes,
+                    completion_message=_asset_preparation_completion_message(provider),
+                    status_callback=status_callback,
+                    environment_status_callback=environment_status_callback,
+                    synchronized_folders=synchronized_folders,
+                    comfyui_root=state.settings.comfyui_root,
+                )
+            except R2CacheError as exc:
+                raise ModalPromptValidationError(str(exc)) from exc
+            return _prepared_state_from_assets(
+                environment_id=environment_id,
+                provider=provider,
+                preparation=preparation,
+            )
+
+        return _prepare_one
+
+    preparers = {
+        environment_id: _make_preparer(environment_id)
+        for environment_id in components_by_environment
+    }
+    readiness = PromptEnvironmentReadiness.start(
+        preparers,
+        prompt_id=prompt_id,
+        max_workers=_REMOTE_ASSET_PREPARATION_MAX_WORKERS,
+    )
+    readiness.wait_for_first_ready()
+    register_prompt_readiness(readiness)
+    state.readiness = readiness
+    state.summary.deferred_readiness_token = readiness.token
+
+    ready_preparations: dict[str, _EnvironmentAssetPreparationResult] = {}
+    for environment_id in components_by_environment:
+        prepared = readiness.get_if_ready(environment_id)
+        if prepared is not None:
+            ready_preparations[environment_id] = _EnvironmentAssetPreparationResult(
+                environment_id=prepared.environment_id,
+                custom_nodes_bundle=prepared.custom_nodes_bundle,
+                component_prompts=prepared.component_prompts,
+                assets_by_component_id=prepared.assets_by_component_id,
+                synchronized_files=prepared.synchronized_files,
+            )
+        else:
+            state.pending_environment_ids.add(environment_id)
+
+    _record_partial_environment_preparations(state, ready_preparations)
+
+
+def _record_partial_environment_preparations(
+    state: _PromptRewriteState,
+    ready_preparations: dict[str, _EnvironmentAssetPreparationResult],
+) -> None:
+    """Record already-ready environments and placeholders for still-pending ones."""
+    if state.settings.sync_custom_nodes:
+        state.summary.custom_nodes_bundles_by_environment = {
+            environment_id: preparation.custom_nodes_bundle
+            for environment_id, preparation in ready_preparations.items()
+        }
+        modal_bundle = next(
+            (
+                state.summary.custom_nodes_bundles_by_environment[
+                    assignment.environment_id
+                ]
+                for assignment in state.assignments.values()
+                if assignment.provider is ExecutionProvider.MODAL
+                and assignment.environment_id in state.summary.custom_nodes_bundles_by_environment
+            ),
+            None,
+        )
+        state.summary.custom_nodes_bundle = modal_bundle or next(
+            iter(state.summary.custom_nodes_bundles_by_environment.values()), None
+        )
+    state.synchronized_files_by_environment = {
+        environment_id: preparation.synchronized_files
+        for environment_id, preparation in ready_preparations.items()
+    }
+    for synchronized_files in state.synchronized_files_by_environment.values():
+        state.summary.synced_assets.extend(item.asset for item in synchronized_files)
+    for component in state.components:
+        component_id = component.representative_node_id
+        assignment = state.assignments[component_id]
+        preparation = ready_preparations.get(assignment.environment_id)
+        if preparation is not None:
+            state.synced_component_prompts[component_id] = (
+                preparation.component_prompts[component_id]
+            )
+            assets = preparation.assets_by_component_id[component_id]
+            state.synced_assets_by_component[component_id] = assets
+            state.summary.synced_assets.extend(assets)
+        else:
+            state.synced_component_prompts[component_id] = {
+                node_id: copy.deepcopy(state.rewritten_prompt[node_id])
+                for node_id in component.node_ids
+            }
+            state.synced_assets_by_component[component_id] = []
+    state.summary.synced_assets = _deduplicate_synced_assets(
+        state.summary.synced_assets
+    )
+
+
+def _prepare_rewrite_assets(
+    state: _PromptRewriteState,
+    *,
+    status_callback: SetupStatusCallback | None,
+    environment_status_callback: EnvironmentSetupStatusCallback | None,
+    defer_multi_environment_readiness: bool = True,
+) -> None:
     """Prepare all environment assets and record their component-scoped results."""
     if status_callback is not None:
         status_callback("Preparing assets for remote execution", None, None)
+    if defer_multi_environment_readiness and len(state.sync_engines) > 1:
+        _prepare_rewrite_assets_deferred(
+            state,
+            status_callback=status_callback,
+            environment_status_callback=environment_status_callback,
+        )
+        return
     try:
         preparations = _prepare_remote_environment_assets(
             components=state.components,
@@ -990,6 +1201,13 @@ def _build_stamped_component_payload(
             state.summary.custom_nodes_bundles_by_environment
         ),
     )
+    if state.readiness is not None and mapped_lane_placements:
+        for placement in mapped_lane_placements:
+            if (
+                isinstance(placement, dict)
+                and placement.get("execution_environment_id") in state.pending_environment_ids
+            ):
+                placement[DEFERRED_READINESS_TOKEN_KEY] = state.readiness.token
     _stamp_execution_assignment(
         payload,
         assignment,
@@ -1005,6 +1223,11 @@ def _build_stamped_component_payload(
         ),
         mapped_lane_placements=mapped_lane_placements,
     )
+    if (
+        state.readiness is not None
+        and assignment.environment_id in state.pending_environment_ids
+    ):
+        payload[DEFERRED_READINESS_TOKEN_KEY] = state.readiness.token
     implicitly_mapped_sources = _implicitly_mapped_boundary_output_sources(
         component=component,
         original_prompt=state.prompt,
@@ -1253,6 +1476,7 @@ def rewrite_prompt_for_modal(
     plan_callback: ExecutionPlanStatusCallback | None = None,
     cancellation_check: Callable[[], bool] | None = None,
     occupied_environment_ids: frozenset[str] = frozenset(),
+    defer_multi_environment_readiness: bool = True,
 ) -> tuple[dict[str, Any], RewriteSummary]:
     """Rewrite connected remote components into provider-backed proxy nodes."""
     if cancellation_check is not None and cancellation_check():
@@ -1298,6 +1522,7 @@ def rewrite_prompt_for_modal(
         state,
         status_callback=status_callback,
         environment_status_callback=environment_status_callback,
+        defer_multi_environment_readiness=defer_multi_environment_readiness,
     )
     _resolve_modal_volume_reload(state)
     _rewrite_remote_components(state)
