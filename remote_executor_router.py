@@ -242,7 +242,7 @@ def _requires_provider_mapped_fan_out(
         payload
     ):
         return False
-    if payload.get("payload_kind") != "subgraph":
+    if payload.get("payload_kind") not in {"subgraph", "mapped_subgraph"}:
         return False
     from .remote.modal_app import _split_batch_boundary_inputs
 

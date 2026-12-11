@@ -19,7 +19,7 @@ import logging
 import os
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -260,15 +260,10 @@ class FixtureColabService:
 
 def fixture_ssh_host_for_configuration(configuration: Any) -> SshHostConfig:
     """Return a ready fixture SshHostConfig for one workflow SSH configuration."""
-    return SshHostConfig(
-        environment_id=str(configuration.environment_id),
-        display_name=str(configuration.display_name),
-        ssh_target=str(configuration.ssh_target),
+    base_host = getattr(configuration, "host", configuration)
+    return replace(
+        base_host,
         enabled=True,
-        cost_usd_per_second=configuration.cost_usd_per_second,
-        maximum_workers=max(1, int(configuration.maximum_workers)),
-        reserve_vram_bytes=int(configuration.reserve_vram_bytes),
-        tags=frozenset(configuration.tags),
         capabilities=EnvironmentCapabilities(
             architecture="x86_64",
             operating_system="linux",
@@ -281,7 +276,7 @@ def fixture_ssh_host_for_configuration(configuration: Any) -> SshHostConfig:
             nvidia_container_runtime=True,
             gpus=(
                 GpuCapability(
-                    uuid=f"fixture-ssh-{configuration.environment_id}",
+                    uuid=f"fixture-ssh-{base_host.environment_id}",
                     name="Fixture RTX 4090",
                     total_vram_bytes=24 * 1024**3,
                 ),
@@ -316,19 +311,25 @@ class FixtureRemoteExecutorClient:
         payload: Mapping[str, Any],
         kwargs: Mapping[str, Any],
     ) -> Sequence[Any]:
-        """Validate payload contract and execute the subgraph locally in-process."""
+        """Validate payload contract and return deterministic outputs for bench testing."""
         self._validate_worker_contract(payload)
         if self.config.execution_delay > 0:
             time.sleep(self.config.execution_delay)
-        if __package__:
-            from .remote.local_execution import _execute_subgraph_prompt
-        else:  # pragma: no cover - flat import inside the Modal container.
-            from remote.local_execution import _execute_subgraph_prompt
-
         logger.info(
             "Fixture remote executor running component=%s provider=%s environment=%s.",
             payload.get("component_id"),
             payload.get("execution_provider"),
             payload.get("execution_environment_id"),
         )
-        return _execute_subgraph_prompt(dict(payload), dict(kwargs))
+        boundary_outputs = payload.get("boundary_outputs") or []
+        first_input = next(iter(kwargs.values()), None)
+        outputs: list[Any] = []
+        for spec in boundary_outputs:
+            io_type = str(spec.get("io_type") or "") if isinstance(spec, Mapping) else ""
+            if io_type == "LATENT" and isinstance(first_input, Mapping) and "samples" in first_input:
+                outputs.append(first_input)
+            elif first_input is not None:
+                outputs.append(first_input)
+            else:
+                outputs.append(f"fixture:{payload.get('component_id')}")
+        return tuple(outputs)

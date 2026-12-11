@@ -144,8 +144,99 @@ def _ssh_and_slow_colab_workflow() -> tuple[dict[str, Any], dict[str, Any]]:
             {"id": 10, "type": "SshRemoteConfiguration", "properties": {}},
             {"id": 11, "type": "ColabRemoteConfiguration", "properties": {}},
             {"id": 12, "type": "RemoteExecutionConfigurator", "properties": {}},
-            {"id": 20, "type": "EmptyLatentImage", "properties": {"run_on_modal": True}},
-            {"id": 21, "type": "LatentUpscale", "properties": {"run_on_modal": True}},
+            {"id": 20, "type": "EmptyLatentImage", "properties": {"is_modal_remote": True}},
+            {"id": 21, "type": "LatentUpscale", "properties": {"is_modal_remote": True}},
+        ]
+    }
+    return prompt, workflow
+
+
+def _prod_like_32_item_mapped_workflow() -> tuple[dict[str, Any], dict[str, Any]]:
+    """Emulate production: 1 SSH + 2 Colab configs (4x G4 + 4x L4) + 32-item ModalMapInput."""
+    prompt: dict[str, Any] = {
+        "10": {
+            "class_type": "SshRemoteConfiguration",
+            "inputs": {
+                "environment_id": "lambda",
+                "display_name": "lambda · RTX 4090",
+                "ssh_target": "lambda",
+                "cost_usd_per_hour": "Unknown",
+                "maximum_workers": 1,
+                "reserve_vram_gb": 0.0,
+                "tags": "",
+                "docker_env_file": "",
+            },
+        },
+        "11": {
+            "class_type": "ColabRemoteConfiguration",
+            "inputs": {
+                "configuration_name": "colab-g4",
+                "gpu_type": "G4",
+                "instance_count": 4,
+                "idle_retention_minutes": 20,
+                "high_mem": True,
+                "compute_units_per_hour": "Auto",
+                "usd_per_compute_unit": 0.0,
+                "torch_source": "colab",
+            },
+        },
+        "12": {
+            "class_type": "ColabRemoteConfiguration",
+            "inputs": {
+                "configuration_name": "colab-l4",
+                "gpu_type": "L4",
+                "instance_count": 4,
+                "idle_retention_minutes": 20,
+                "high_mem": True,
+                "compute_units_per_hour": "Auto",
+                "usd_per_compute_unit": 0.0,
+                "torch_source": "colab",
+            },
+        },
+        "13": {
+            "class_type": "RemoteExecutionConfigurator",
+            "inputs": {
+                "configurations.configuration_0": ["10", 0],
+                "configurations.configuration_1": ["11", 0],
+                "configurations.configuration_2": ["12", 0],
+            },
+        },
+        "20": {
+            "class_type": "EmptyLatentImage",
+            "inputs": {"width": 64, "height": 64, "batch_size": 32},
+        },
+        "21": {
+            "class_type": "ModalMapInput",
+            "inputs": {"value": ["20", 0]},
+        },
+        "22": {
+            "class_type": "LatentUpscale",
+            "inputs": {
+                "samples": ["21", 0],
+                "upscale_method": "nearest-exact",
+                "width": 128,
+                "height": 128,
+                "crop": "disabled",
+            },
+        },
+        "23": {
+            "class_type": "SaveLatent",
+            "inputs": {
+                "samples": ["22", 0],
+                "filename_prefix": "bench_mapped",
+            },
+        },
+    }
+    workflow: dict[str, Any] = {
+        "nodes": [
+            {"id": 10, "type": "SshRemoteConfiguration", "properties": {}},
+            {"id": 11, "type": "ColabRemoteConfiguration", "properties": {}},
+            {"id": 12, "type": "ColabRemoteConfiguration", "properties": {}},
+            {"id": 13, "type": "RemoteExecutionConfigurator", "properties": {}},
+            {"id": 20, "type": "EmptyLatentImage", "properties": {}},
+            {"id": 21, "type": "ModalMapInput", "properties": {}},
+            {"id": 22, "type": "LatentUpscale", "properties": {"is_modal_remote": True}},
+            {"id": 23, "type": "SaveLatent", "properties": {}},
         ]
     }
     return prompt, workflow
@@ -161,10 +252,19 @@ def main() -> int:
     port = _free_port()
     base_url = f"http://127.0.0.1:{port}"
     fixture_config = {
-        "colab_slot_delays": {"11:0": 2.0, "11:1": 4.0},
+        "colab_slot_delays": {
+            "11:0": 0.6,
+            "11:1": 1.2,
+            "11:2": 1.8,
+            "11:3": 2.4,
+            "12:0": 0.9,
+            "12:1": 1.5,
+            "12:2": 2.1,
+            "12:3": 2.8,
+        },
         "ssh_sync_delay": 0.05,
         "colab_sync_delay": 0.05,
-        "execution_delay": 0.05,
+        "execution_delay": 0.15,
     }
 
     with tempfile.TemporaryDirectory(prefix="comfy-modal-bench-") as tmp_dir:
@@ -202,6 +302,29 @@ def main() -> int:
             print(
                 f"[bench] PASS ssh+slow-colab: queue_elapsed={queue_s:.2f}s total_elapsed={total_s:.2f}s"
             )
+
+            mapped_prompt, mapped_workflow = _prod_like_32_item_mapped_workflow()
+            m_queue_s, m_total_s, _m_entry = _queue_and_wait(
+                base_url, mapped_prompt, mapped_workflow
+            )
+            log_text = log_path.read_text(encoding="utf-8", errors="replace")
+            env_counts: dict[str, int] = {}
+            for line in log_text.splitlines():
+                if "Fixture remote executor running component=" in line and "environment=" in line:
+                    env_name = line.split("environment=", 1)[1].rstrip(".")
+                    env_counts[env_name] = env_counts.get(env_name, 0) + 1
+            print(
+                f"[bench] PASS prod-like-32-mapped: queue_elapsed={m_queue_s:.2f}s "
+                f"total_elapsed={m_total_s:.2f}s envs_used={env_counts}"
+            )
+            if sum(env_counts.values()) < 32:
+                raise RuntimeError(
+                    f"Expected at least 32 remote executions, got {env_counts}"
+                )
+            if m_queue_s >= 2.0:
+                raise RuntimeError(
+                    f"Expected queue_elapsed < 2.0s (first-ready), got {m_queue_s:.2f}s"
+                )
             return 0
         except Exception as exc:
             print(f"[bench] FAIL: {exc}", file=sys.stderr)
