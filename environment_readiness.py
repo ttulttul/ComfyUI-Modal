@@ -203,6 +203,11 @@ class PromptEnvironmentReadiness:
         """Block until one specific environment finishes preparing."""
         future = self._futures.get(environment_id)
         if future is None:
+            for candidate in self._futures.values():
+                if candidate.done() and candidate.exception() is None:
+                    result = candidate.result()
+                    if result.environment_id == environment_id:
+                        return result
             raise KeyError(
                 f"Environment {environment_id!r} is not tracked by readiness token {self.token!r}."
             )

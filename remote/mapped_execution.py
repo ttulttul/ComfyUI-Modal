@@ -1365,6 +1365,7 @@ def _apply_lane_placement(
     """Return a copy of one phase payload routed to a specific provider lane runtime."""
     routed = dict(phase_payload)
     routed.pop("mapped_lane_placements", None)
+    routed.pop(DEFERRED_READINESS_TOKEN_KEY, None)
     _strip_provider_placement_fields(routed)
     routed.update(lane_placement)
     return routed
