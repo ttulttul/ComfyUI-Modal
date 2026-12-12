@@ -10,6 +10,11 @@ import logging
 import threading
 from typing import Any, Awaitable, Callable, Iterable, Mapping
 
+from ..environment_readiness import (
+    DEFERRED_READINESS_TOKEN_KEY,
+    apply_prepared_environment_to_payload,
+    get_prompt_readiness,
+)
 from ..remote_protocol import (
     SYNCHRONIZED_FILES_PAYLOAD_KEY,
     carry_comfy_list_input_counts,
@@ -1317,6 +1322,42 @@ def _strip_provider_placement_fields(payload: dict[str, Any]) -> None:
             payload.pop(key, None)
 
 
+def _first_ready_lane_placement(
+    lane_placements: Sequence[Mapping[str, Any]],
+) -> Mapping[str, Any]:
+    """Return the first already-ready lane placement, falling back to lane 0."""
+    for placement in lane_placements:
+        token = placement.get(DEFERRED_READINESS_TOKEN_KEY)
+        if not isinstance(token, str) or not token:
+            return placement
+        readiness = get_prompt_readiness(token)
+        env_id = str(placement.get("execution_environment_id") or "").strip()
+        if readiness is not None and env_id and readiness.is_ready(env_id):
+            return placement
+    return lane_placements[0]
+
+
+async def _resolve_lane_placement_async(
+    lane_placement: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Await deferred readiness for one mapped lane placement if still pending."""
+    token = lane_placement.get(DEFERRED_READINESS_TOKEN_KEY)
+    if not isinstance(token, str) or not token:
+        return dict(lane_placement)
+    readiness = get_prompt_readiness(token)
+    if readiness is None:
+        raise RuntimeError(
+            f"Deferred remote environment readiness token {token!r} is no longer active."
+        )
+    environment_id = str(lane_placement.get("execution_environment_id") or "").strip()
+    if not environment_id:
+        raise RuntimeError(
+            "Deferred mapped lane placement is missing execution_environment_id."
+        )
+    prepared = await readiness.wait_for_environment_async(environment_id)
+    return apply_prepared_environment_to_payload(lane_placement, prepared)
+
+
 def _apply_lane_placement(
     phase_payload: dict[str, Any],
     lane_placement: Mapping[str, Any],
@@ -1324,6 +1365,7 @@ def _apply_lane_placement(
     """Return a copy of one phase payload routed to a specific provider lane runtime."""
     routed = dict(phase_payload)
     routed.pop("mapped_lane_placements", None)
+    routed.pop(DEFERRED_READINESS_TOKEN_KEY, None)
     _strip_provider_placement_fields(routed)
     routed.update(lane_placement)
     return routed
@@ -1516,8 +1558,11 @@ async def _invoke_implicitly_mapped_subgraph_async(
         elif static_execute_node_ids:
             static_payload = _build_static_mapped_payload(hybrid_payload)
             if use_provider_lanes:
+                ready_placement = await _resolve_lane_placement_async(
+                    _first_ready_lane_placement(lane_placements)
+                )
                 static_payload = _apply_lane_placement(
-                    static_payload, lane_placements[0]
+                    static_payload, ready_placement
                 )
             static_response = await invoke_payload(
                 static_payload,
@@ -1529,6 +1574,7 @@ async def _invoke_implicitly_mapped_subgraph_async(
 
         per_item_outputs: list[tuple[Any, ...] | None] = [None] * total_items
         completed_items = 0
+        active_lanes = parallelism
         all_items_completed = asyncio.Event()
         stop_dispatch_requested = asyncio.Event()
         worker_failure: asyncio.Future[
@@ -1554,12 +1600,50 @@ async def _invoke_implicitly_mapped_subgraph_async(
 
         async def run_worker(lane_index: int) -> None:
             """Execute queued implicit mapped items through one stable local worker lane."""
-            nonlocal completed_items
+            nonlocal completed_items, active_lanes
             try:
                 raise_if_local_interrupted()
+                if use_provider_lanes and lane_index < len(lane_placements):
+                    try:
+                        lane_placements[lane_index] = await _resolve_lane_placement_async(
+                            lane_placements[lane_index]
+                        )
+                    except Exception as lane_exc:
+                        if _exception_indicates_interruption(lane_exc):
+                            raise
+                        if active_lanes > 1 and not all_items_completed.is_set():
+                            active_lanes -= 1
+                            logger.warning(
+                                "Skipping deferred mapped lane %d for component=%s after "
+                                "environment preparation failed (%s); %d lane(s) remain active.",
+                                lane_index,
+                                payload.get("component_id"),
+                                lane_exc,
+                                active_lanes,
+                            )
+                            return
+                        raise
+                    if stop_dispatch_requested.is_set() or all_items_completed.is_set():
+                        return
                 if use_seeded_remote_lanes or use_provider_seeded_lanes:
                     _emit_local_mapped_lane_progress_start(payload, lane_index)
-                    await seed_lane(lane_index)
+                    try:
+                        await seed_lane(lane_index)
+                    except Exception as seed_exc:
+                        if _exception_indicates_interruption(seed_exc):
+                            raise
+                        if active_lanes > 1 and not all_items_completed.is_set():
+                            active_lanes -= 1
+                            logger.warning(
+                                "Skipping mapped lane %d for component=%s after lane seeding "
+                                "failed (%s); %d lane(s) remain active.",
+                                lane_index,
+                                payload.get("component_id"),
+                                seed_exc,
+                                active_lanes,
+                            )
+                            return
+                        raise
                 elif use_provider_lanes:
                     _emit_local_mapped_lane_progress_start(payload, lane_index)
                 while True:

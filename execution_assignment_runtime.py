@@ -302,6 +302,14 @@ def _configured_provider_metadata(
         else None
     )
     if assignment.provider is ExecutionProvider.COLAB:
+        lease = execution_plan.colab_leases_by_environment.get(assignment.environment_id)
+        if lease is None and assignment.environment_id in execution_plan.deferred_environment_acquirers:
+            if isinstance(configuration, ColabRemoteConfiguration):
+                return {
+                    "remote_configuration_id": configuration.configuration_id,
+                    "remote_configuration_name": configuration.display_name,
+                }
+            return {}
         return _colab_provider_metadata(
             execution_plan.colab_leases_by_environment[assignment.environment_id],
             configuration if isinstance(configuration, ColabRemoteConfiguration) else None,

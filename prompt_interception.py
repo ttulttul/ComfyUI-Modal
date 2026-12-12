@@ -32,6 +32,7 @@ if __package__:
         validate_remote_component_transport_compatibility,
     )
     from .execution_assignment_runtime import (
+        _colab_provider_metadata,
         _configured_provider_metadata,
         _ensure_remote_sync_backend,
         _execution_location_for_assignment,
@@ -106,6 +107,7 @@ else:  # pragma: no cover - flat import inside the Modal container.
         validate_remote_component_transport_compatibility,
     )
     from execution_assignment_runtime import (
+        _colab_provider_metadata,
         _configured_provider_metadata,
         _ensure_remote_sync_backend,
         _execution_location_for_assignment,
@@ -773,6 +775,24 @@ def _sync_engine_for_assignment(
     cancellation_check: Callable[[], bool] | None,
 ) -> ModalAssetSyncEngine:
     """Return the provider-specific sync engine for one assignment."""
+    from .remote_fixtures import (
+        FixtureAssetSyncEngine,
+        RemoteFixtureConfig,
+        use_remote_fixtures,
+    )
+
+    if use_remote_fixtures():
+        fixture_config = RemoteFixtureConfig.from_environment()
+        delay = (
+            fixture_config.modal_sync_delay
+            if assignment.provider is ExecutionProvider.MODAL
+            else fixture_config.ssh_sync_delay
+        )
+        return FixtureAssetSyncEngine(
+            environment_id=assignment.environment_id,
+            sync_delay_seconds=delay,
+            cancellation_check=cancellation_check,
+        )  # type: ignore[return-value]
     if assignment.provider is ExecutionProvider.MODAL:
         _ensure_remote_sync_backend(state.settings, state.sync_engine)
         return state.sync_engine
@@ -811,6 +831,11 @@ def _build_environment_sync_engines(
     cancellation_check: Callable[[], bool] | None,
 ) -> None:
     """Build one asset synchronization engine per selected environment."""
+    deferred_acquirers = (
+        state.execution_plan.deferred_environment_acquirers
+        if state.execution_plan is not None
+        else {}
+    )
     lane_assignment_map = (
         state.execution_plan.mapped_lane_assignments_by_component
         if state.execution_plan is not None
@@ -825,7 +850,10 @@ def _build_environment_sync_engines(
         lane_assignments = lane_assignment_map.get(component_id)
         if lane_assignments:
             for lane_assignment in lane_assignments:
-                if lane_assignment.environment_id in state.sync_engines:
+                if (
+                    lane_assignment.environment_id in state.sync_engines
+                    or lane_assignment.environment_id in deferred_acquirers
+                ):
                     continue
                 state.sync_engines[lane_assignment.environment_id] = (
                     _sync_engine_for_assignment(
@@ -835,7 +863,10 @@ def _build_environment_sync_engines(
             continue
         lane_environment_ids = lane_map.get(component_id) or (assignment.environment_id,)
         for environment_id in lane_environment_ids:
-            if environment_id in state.sync_engines:
+            if (
+                environment_id in state.sync_engines
+                or environment_id in deferred_acquirers
+            ):
                 continue
             lane_assignment = (
                 assignment
@@ -974,12 +1005,19 @@ def _prepare_rewrite_assets_deferred(
     *,
     status_callback: SetupStatusCallback | None,
     environment_status_callback: EnvironmentSetupStatusCallback | None,
+    cancellation_check: Callable[[], bool] | None = None,
 ) -> None:
-    """Start per-environment asset prep in the background and return on first ready."""
+    """Start per-environment capacity + asset prep in the background and return on first ready."""
     components_by_environment, providers_by_environment = (
         _environment_components_and_providers(state)
     )
+    deferred_acquirers = (
+        state.execution_plan.deferred_environment_acquirers
+        if state.execution_plan is not None
+        else {}
+    )
     locks_by_engine: dict[int, threading.Lock] = {}
+    lease_state_lock = threading.Lock()
     synchronized_folders = _workflow_synchronized_folders(state)
     prompt_snapshot = copy.deepcopy(state.rewritten_prompt)
     prompt_id = (
@@ -990,14 +1028,43 @@ def _prepare_rewrite_assets_deferred(
 
     def _make_preparer(environment_id: str) -> Callable[[], PreparedEnvironmentState]:
         provider = providers_by_environment[environment_id]
-        engine = state.sync_engines[environment_id]
-        lock = locks_by_engine.setdefault(id(engine), threading.Lock())
         env_components = list(components_by_environment[environment_id])
+        acquirer = deferred_acquirers.get(environment_id)
 
         def _prepare_one() -> PreparedEnvironmentState:
+            resolved_env_id = environment_id
+            execution_location: str | None = None
+            provider_metadata: dict[str, Any] = {}
+            if acquirer is not None:
+                lease = acquirer()
+                resolved_env_id = lease.environment_id
+                if provider is ExecutionProvider.COLAB:
+                    if state.colab_service is None:
+                        raise ModalPromptValidationError(
+                            "Google Colab assignment has no active controller service."
+                        )
+                    with lease_state_lock:
+                        state.colab_leases[lease.environment_id] = lease
+                    engine = state.colab_service.sync_engine(lease)
+                    engine.cancellation_check = cancellation_check
+                    lock = threading.Lock()
+                    configuration = (
+                        state.execution_plan.configurations_by_id.get(lease.profile_id)
+                        if state.execution_plan is not None
+                        else None
+                    )
+                    execution_location = lease.profile_name or lease.environment_id
+                    provider_metadata = _colab_provider_metadata(lease, configuration)
+                else:
+                    raise ModalPromptValidationError(
+                        f"Unsupported deferred capacity provider {provider!r}."
+                    )
+            else:
+                engine = state.sync_engines[environment_id]
+                lock = locks_by_engine.setdefault(id(engine), threading.Lock())
             try:
                 preparation = _prepare_environment_assets(
-                    environment_id=environment_id,
+                    environment_id=resolved_env_id,
                     components=env_components,
                     sync_engine=engine,
                     engine_lock=lock,
@@ -1011,11 +1078,18 @@ def _prepare_rewrite_assets_deferred(
                 )
             except R2CacheError as exc:
                 raise ModalPromptValidationError(str(exc)) from exc
-            return _prepared_state_from_assets(
-                environment_id=environment_id,
+            prepared = _prepared_state_from_assets(
+                environment_id=resolved_env_id,
                 provider=provider,
                 preparation=preparation,
             )
+            if execution_location is not None or provider_metadata:
+                return replace(
+                    prepared,
+                    execution_location=execution_location,
+                    provider_metadata=provider_metadata,
+                )
+            return prepared
 
         return _prepare_one
 
@@ -1036,7 +1110,7 @@ def _prepare_rewrite_assets_deferred(
     ready_preparations: dict[str, _EnvironmentAssetPreparationResult] = {}
     for environment_id in components_by_environment:
         prepared = readiness.get_if_ready(environment_id)
-        if prepared is not None:
+        if prepared is not None and environment_id not in deferred_acquirers:
             ready_preparations[environment_id] = _EnvironmentAssetPreparationResult(
                 environment_id=prepared.environment_id,
                 custom_nodes_bundle=prepared.custom_nodes_bundle,
@@ -1108,15 +1182,23 @@ def _prepare_rewrite_assets(
     status_callback: SetupStatusCallback | None,
     environment_status_callback: EnvironmentSetupStatusCallback | None,
     defer_multi_environment_readiness: bool = True,
+    cancellation_check: Callable[[], bool] | None = None,
 ) -> None:
     """Prepare all environment assets and record their component-scoped results."""
     if status_callback is not None:
         status_callback("Preparing assets for remote execution", None, None)
-    if defer_multi_environment_readiness and len(state.sync_engines) > 1:
+    deferred_acquirers = (
+        state.execution_plan.deferred_environment_acquirers
+        if state.execution_plan is not None
+        else {}
+    )
+    total_environments = len(state.sync_engines) + len(deferred_acquirers)
+    if (defer_multi_environment_readiness and total_environments > 1) or deferred_acquirers:
         _prepare_rewrite_assets_deferred(
             state,
             status_callback=status_callback,
             environment_status_callback=environment_status_callback,
+            cancellation_check=cancellation_check,
         )
         return
     try:
@@ -1278,11 +1360,19 @@ def _build_stamped_component_payload(
     )
     if state.readiness is not None and mapped_lane_placements:
         for placement in mapped_lane_placements:
-            if (
-                isinstance(placement, dict)
-                and placement.get("execution_environment_id") in state.pending_environment_ids
-            ):
+            if isinstance(placement, dict):
                 placement[DEFERRED_READINESS_TOKEN_KEY] = state.readiness.token
+    provider_metadata = _configured_provider_metadata(
+        execution_plan=state.execution_plan,
+        assignment=assignment,
+        vast_leases_by_environment=state.vast_leases,
+    )
+    if (
+        state.readiness is not None
+        and assignment.environment_id in state.pending_environment_ids
+    ):
+        provider_metadata = dict(provider_metadata or {})
+        provider_metadata[DEFERRED_READINESS_TOKEN_KEY] = state.readiness.token
     _stamp_execution_assignment(
         payload,
         assignment,
@@ -1291,18 +1381,9 @@ def _build_stamped_component_payload(
         _execution_location_for_assignment(
             assignment, state.ssh_hosts, state.vast_leases, state.colab_leases
         ),
-        _configured_provider_metadata(
-            execution_plan=state.execution_plan,
-            assignment=assignment,
-            vast_leases_by_environment=state.vast_leases,
-        ),
+        provider_metadata,
         mapped_lane_placements=mapped_lane_placements,
     )
-    if (
-        state.readiness is not None
-        and assignment.environment_id in state.pending_environment_ids
-    ):
-        payload[DEFERRED_READINESS_TOKEN_KEY] = state.readiness.token
     implicitly_mapped_sources = _implicitly_mapped_boundary_output_sources(
         component=component,
         original_prompt=state.prompt,
@@ -1598,6 +1679,7 @@ def rewrite_prompt_for_modal(
         status_callback=status_callback,
         environment_status_callback=environment_status_callback,
         defer_multi_environment_readiness=defer_multi_environment_readiness,
+        cancellation_check=cancellation_check,
     )
     _resolve_modal_volume_reload(state)
     _rewrite_remote_components(state)

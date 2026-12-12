@@ -203,6 +203,7 @@ class ComponentExecutionPlan:
     mapped_lane_assignments_by_component: dict[str, tuple[ExecutionAssignment, ...]] = (
         field(default_factory=dict)
     )
+    deferred_environment_acquirers: dict[str, Any] = field(default_factory=dict)
     resolved_llm_profiles: dict[str, Any] = field(default_factory=dict)
 
 
