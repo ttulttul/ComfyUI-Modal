@@ -175,12 +175,12 @@ const transformedSource = `${[
   "  patchQueuePrompt,",
   "  queueErrorMessage,",
   "  setRemoteFlag,",
-  "  synchronizeRemoteFlagFromWidget,",
   "  extractRemoteNodeIds,",
   "  setSandwichedLocalNodeIds,",
   "  isSandwichedLocalNode,",
   "  localBottleneckBadgeContainsPoint,",
   "  decorateNode,",
+  "  syncVueRemoteSwitch,",
   "  setAllEligibleWorkflowNodesRemote,",
   "  selectedModalGpu,",
   "  setSelectedModalGpu,",
@@ -965,24 +965,57 @@ modalToggle.handleModalProgress({
 });
 assert.equal(modalToggle.getRemoteVisualState({ id: "11" })?.phase, modalToggle.STATE_READY);
 
-const toggleSyncNode = {
-  properties: {},
-  __modalToggleWidget: { value: false },
-};
-modalToggle.setRemoteFlag(toggleSyncNode, true);
-assert.equal(toggleSyncNode.properties.is_modal_remote, true);
-assert.equal(toggleSyncNode.__modalToggleWidget.value, true);
-modalToggle.setRemoteFlag(toggleSyncNode, false);
-assert.equal(toggleSyncNode.properties.is_modal_remote, false);
-assert.equal(toggleSyncNode.__modalToggleWidget.value, false);
-
-const restoredToggleNode = {
-  comfyClass: "ModalLLM",
+// Dynamic inputs can grow without a remote widget shifting their positions.
+const titleNode = {
+  comfyClass: "KSampler",
+  size: [300, 120],
   properties: { is_modal_remote: true },
-  __modalToggleWidget: { value: false },
+  widgets: [{ name: "input_1" }],
+  title_buttons: [],
+  addTitleButton(options) {
+    this.title_buttons.push(options);
+    return options;
+  },
+  onTitleButtonClick() { return "other"; },
 };
-modalToggle.synchronizeRemoteFlagFromWidget(restoredToggleNode);
-assert.equal(restoredToggleNode.properties.is_modal_remote, false);
+modalToggle.decorateNode(titleNode);
+modalToggle.decorateNode(titleNode);
+titleNode.widgets.push({ name: "input_2" });
+assert.deepEqual(titleNode.widgets.map(w => w.name), ["input_1", "input_2"]);
+assert.equal(titleNode.title_buttons.length, 1);
+const [remoteButton] = titleNode.title_buttons;
+assert.equal(titleNode.onTitleButtonClick({ name: "other" }), "other");
+titleNode.onTitleButtonClick(remoteButton);
+assert.equal(titleNode.properties.is_modal_remote, false);
+titleNode.onConfigure({ widgets_values_named: { "Run Remotely": true } });
+assert.equal(titleNode.properties.is_modal_remote, true);
+titleNode.onConfigure({ widgets_values_named: { "Run on Modal": false } });
+assert.equal(titleNode.properties.is_modal_remote, false);
+modalToggle.setRemoteFlag(titleNode, true);
+titleNode.onConfigure({ properties: titleNode.properties });
+assert.equal(titleNode.properties.is_modal_remote, true);
+const fullWidth = remoteButton.getWidth();
+titleNode.size[0] = 160;
+const switchContext = new Proxy({}, { get: () => () => {} });
+remoteButton.draw(switchContext, 121, -26);
+assert.equal(remoteButton.isPointInside(140, -15), true);
+assert.equal(remoteButton.isPointInside(140, 10), false);
+assert.equal(remoteButton.isPointInside(70, -15), false);
+const headerRow = new FakeVueElement("div");
+const headerNode = { querySelector: () => headerRow };
+globalThis.document.createElement = tag => Object.assign(new FakeVueElement(tag), {
+  addEventListener() {},
+});
+modalToggle.syncVueRemoteSwitch(headerNode, titleNode);
+globalThis.document.createElement = originalCreateElement;
+const [vueSwitch] = headerRow.children;
+assert.equal(vueSwitch.getAttribute("aria-checked"), "true");
+vueSwitch.onclick({ stopPropagation() {} });
+modalToggle.syncVueRemoteSwitch(headerNode, titleNode);
+assert.equal(headerRow.children.length, 1);
+assert.equal(vueSwitch.getAttribute("aria-checked"), "false");
+assert.equal(titleNode.properties.is_modal_remote, false);
+assert.ok(remoteButton.getWidth() < fullWidth);
 assert.deepEqual(
   modalToggle.extractRemoteNodeIds({
     nodes: [
@@ -1012,19 +1045,16 @@ const eligibleNode = {
   id: "eligible",
   comfyClass: "KSampler",
   properties: {},
-  __modalToggleWidget: { value: false },
 };
 const internalNode = {
   id: "internal",
   comfyClass: "ModalUniversalExecutor_deadbeef",
   properties: {},
-  __modalToggleWidget: { value: false },
 };
 const nestedEligibleNode = {
   id: "nested",
   comfyClass: "CheckpointLoaderSimple",
   properties: {},
-  __modalToggleWidget: { value: false },
 };
 globalThis.__modalAppStub.rootGraph = {
   nodes: [
@@ -1033,7 +1063,6 @@ globalThis.__modalAppStub.rootGraph = {
       id: "subgraph-owner",
       comfyClass: "Subgraph",
       properties: {},
-      __modalToggleWidget: { value: false },
       subgraph: {
         nodes: [nestedEligibleNode, internalNode],
       },
@@ -1042,18 +1071,12 @@ globalThis.__modalAppStub.rootGraph = {
 };
 assert.equal(modalToggle.setAllEligibleWorkflowNodesRemote(true), 3);
 assert.equal(eligibleNode.properties.is_modal_remote, true);
-assert.equal(eligibleNode.__modalToggleWidget.value, true);
 assert.equal(nestedEligibleNode.properties.is_modal_remote, true);
-assert.equal(nestedEligibleNode.__modalToggleWidget.value, true);
 assert.equal(internalNode.properties.is_modal_remote, undefined);
-assert.equal(internalNode.__modalToggleWidget.value, false);
 assert.equal(modalToggle.setAllEligibleWorkflowNodesRemote(false), 3);
 assert.equal(eligibleNode.properties.is_modal_remote, false);
-assert.equal(eligibleNode.__modalToggleWidget.value, false);
 assert.equal(nestedEligibleNode.properties.is_modal_remote, false);
-assert.equal(nestedEligibleNode.__modalToggleWidget.value, false);
 assert.equal(internalNode.properties.is_modal_remote, undefined);
-assert.equal(internalNode.__modalToggleWidget.value, false);
 globalThis.__modalAppStub.rootGraph = null;
 
 resetFrontendState();
@@ -2372,7 +2395,6 @@ const leafSampler = {
   id: "11",
   comfyClass: "KSampler",
   properties: { is_modal_remote: false },
-  __modalToggleWidget: { value: false },
 };
 const leafPreview = {
   id: "12",
@@ -2383,20 +2405,17 @@ const innerDecoder = {
   id: "21",
   comfyClass: "VAEDecode",
   properties: {},
-  __modalToggleWidget: { value: false },
 };
 const innerSubgraphContainer = {
   id: "20",
   comfyClass: "inner-subgraph-uuid",
   properties: {},
-  __modalToggleWidget: { value: false },
   subgraph: { nodes: [innerDecoder] },
 };
 const outerSubgraphContainer = {
   id: "10",
   comfyClass: "outer-subgraph-uuid",
   properties: {},
-  __modalToggleWidget: { value: false },
   subgraph: { nodes: [leafSampler, leafPreview, innerSubgraphContainer] },
 };
 globalThis.__modalAppStub.rootGraph = { nodes: [outerSubgraphContainer] };
@@ -2404,7 +2423,6 @@ globalThis.__modalAppStub.graph.rootGraph = globalThis.__modalAppStub.rootGraph;
 modalToggle.setRemoteFlag(outerSubgraphContainer, true);
 for (const enabledNode of [outerSubgraphContainer, leafSampler, innerSubgraphContainer, innerDecoder]) {
   assert.equal(enabledNode.properties.is_modal_remote, true, `node ${enabledNode.id} enabled`);
-  assert.equal(enabledNode.__modalToggleWidget.value, true, `node ${enabledNode.id} widget enabled`);
 }
 assert.equal(leafPreview.properties.is_modal_remote, undefined, "previews inside stay local");
 

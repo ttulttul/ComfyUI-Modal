@@ -284,7 +284,7 @@ def test_nodes_2_0_decorations_follow_vue_mounts_and_visual_refreshes() -> None:
 
     assert "function installVueNodeDecorationObserver()" in source
     assert "vueNodeObserver = new MutationObserver((records) => {" in source
-    assert 'addedNode.matches?.(".lg-node[data-node-id]")' in source
+    assert 'addedNode.matches?.(".lg-node[data-node-id], .lg-node-header")' in source
     assert (
         "vueNodeObserver.observe(document.body, { childList: true, subtree: true });"
         in source
@@ -797,7 +797,7 @@ def test_modal_context_menu_marks_nodes_across_subgraphs() -> None:
     assert "candidate.subgraph?.id === subgraphId" in source
     assert "function setWorkflowNodePathsRemote(workflowNodePaths, value)" in source
     assert "setRemoteFlag(node, value);" in source
-    assert "node.__modalToggleWidget.value = enabled;" in source
+    assert "node.properties[REMOTE_PROPERTY] = enabled;" in source
 
 
 def test_modal_context_menu_can_set_all_eligible_nodes() -> None:
