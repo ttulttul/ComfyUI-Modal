@@ -1271,3 +1271,8 @@ The README screenshot was taken from a throwaway ComfyUI (current upstream check
   - `execution_scheduling.py` expands mapped components across all compatible remote configurations (primary first, capped by known item count when available), recording full per-lane `ExecutionAssignment`s in `ComponentExecutionPlan.mapped_lane_assignments_by_component` while preserving Modal's native warmup/affinity fan-out when only a single Modal configuration is compatible.
   - `prompt_interception.py` and `execution_assignment_runtime.py` prepare sync engines, custom-node bundles, and per-lane `mapped_lane_placements` using each lane's actual provider and configuration metadata.
   - `remote_executor_router.py` routes each mapped phase, item, cleanup, and run-once replica through `_client_for_payload(phase_payload)` (invoking Modal lanes with `allow_implicit_mapping=False`), deduplicates run-once replicas by `execution_environment_id`, and strips stale provider placement keys when switching providers across lanes.
+
+
+## Node-selected files
+
+Font dropdowns can contain family and style names that cannot be resolved by model filename scanning. Resolve those names on the controller using the installed node class. Add the files to the environment's synchronized manifest so mapped phases, warm workers and volume reloads all receive the same assets.

@@ -87,6 +87,7 @@ if __package__:
         SynchronizedFile,
         local_comfyui_root,
         sync_synchronized_folders,
+        sync_node_files,
         synchronized_files_payload,
         uploaded_synchronized_paths,
     )
@@ -162,6 +163,7 @@ else:  # pragma: no cover - flat import inside the Modal container.
         SynchronizedFile,
         local_comfyui_root,
         sync_synchronized_folders,
+        sync_node_files,
         synchronized_files_payload,
         uploaded_synchronized_paths,
     )
@@ -256,6 +258,11 @@ def _prepare_environment_assets(
             sync_engine=sync_engine,
             synchronized_folders=synchronized_folders,
             comfyui_root=comfyui_root,
+            status_callback=environment_callback,
+        )
+        synchronized_files += sync_node_files(
+            sync_engine,
+            (rewritten_prompt[node_id] for component in components for node_id in component.node_ids),
             status_callback=environment_callback,
         )
         component_prompts, assets_by_component_id = (

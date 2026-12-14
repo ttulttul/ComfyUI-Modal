@@ -10,7 +10,9 @@ links those files into place before executing the prompt.
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Iterable, Sequence
+import sys
+from typing import Any
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Protocol
@@ -95,6 +97,36 @@ def list_synchronized_folder_files(
             comfyui_root,
         )
     return files
+
+
+def sync_node_files(
+    sync_engine: _FileSyncEngine,
+    prompt_nodes: Iterable[Mapping[str, Any]],
+    *,
+    status_callback: SetupStatusCallback | None = None,
+) -> tuple[SynchronizedFile, ...]:
+    """Upload files selected by installed nodes assigned to this environment."""
+    registry = getattr(sys.modules.get("nodes"), "NODE_CLASS_MAPPINGS", {})
+    planned: dict[str, Path] = {}
+    for node in prompt_nodes:
+        node_class = registry.get(node.get("class_type"))
+        resolve = getattr(node_class, "MODAL_SYNC_FILES", None)
+        if not callable(resolve):
+            continue
+        for relative, source in resolve(node.get("inputs", {})).items():
+            destination = PurePosixPath(relative)
+            if (destination.parts[:1] != ("models",) or len(destination.parts) < 2
+                    or ".." in destination.parts or "\\" in relative):
+                raise ValueError(f"Invalid node asset destination: {relative!r}")
+            key = destination.as_posix()
+            if planned.setdefault(key, source) != source:
+                raise ValueError(f"Conflicting node assets for {key}")
+    assets: dict[Path, SyncedAsset] = {}
+    for source in dict.fromkeys(planned.values()):
+        assets[source] = sync_engine.sync_file(source, status_callback=status_callback)
+    if planned:
+        logger.info("Synchronized %d node-selected files.", len(assets))
+    return tuple(SynchronizedFile(key, assets[source]) for key, source in planned.items())
 
 
 def sync_synchronized_folders(
