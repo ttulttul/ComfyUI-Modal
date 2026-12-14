@@ -614,6 +614,8 @@ Custom-node sync is enabled by default in remote mode. When enabled, Modal-Sync 
 
 ### Synchronizing Extra Folders
 
+Nodes can declare files for automatic synchronization with a static `MODAL_SYNC_FILES(inputs)` method. It returns a mapping from ComfyUI-relative destinations under `models/` to local `Path` objects. Resolve selections from a trusted catalog, never from arbitrary prompt paths. For example, Skoogeer Text Overlay can send its selected font collection without a Synchronize Folder node. Only use fonts you may copy to the remote environment.
+
 Some custom nodes open files directly from a folder of their own, such as `models/Nudenet`, instead of taking a model filename as an input. Prompt-driven sync cannot see those files. For such nodes, add a **Synchronize Folder** node, set `folder_path` to the folder relative to the local ComfyUI folder (for example `models/Nudenet`), and connect its output to a `configuration_N` input of the **Remote Execution Configurator**.
 
 At queue time every file beneath that folder (excluding dot-files and dot-folders) is uploaded through the same content-addressed sync, so unchanged files are never re-uploaded. Before each remote execution, the worker links every file to the same relative path inside its ComfyUI folder, for example `/root/comfyui_src/models/Nudenet/nudenet.onnx`. An existing regular file at that path in the worker image is left untouched. Absolute paths, `~`, and `..` segments are rejected, and a folder that does not exist fails the queue request with a validation error.

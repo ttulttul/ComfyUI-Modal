@@ -388,3 +388,28 @@ def test_component_payloads_carry_the_synchronized_manifest(
 
     assert with_manifest == {"synchronized_files": [dict(manifest[0])]}
     assert without_manifest == {}
+
+
+def test_node_selected_files(tmp_path: Path, monkeypatch: Any, extension_package: object) -> None:
+    """Two nodes using faces from one collection upload it once."""
+    import sys
+    from types import SimpleNamespace
+
+    module = _package_module("synchronized_folders")
+    source = tmp_path / "Collection.ttc"
+    source.write_bytes(b"collection")
+
+    def files(inputs: dict[str, str]) -> dict[str, Path]:
+        """Return the selected face's remote destination."""
+        return {f"models/fonts/{inputs['font']}.ttc": source}
+
+    node = SimpleNamespace(MODAL_SYNC_FILES=files)
+    monkeypatch.setitem(sys.modules, "nodes", SimpleNamespace(NODE_CLASS_MAPPINGS={"Overlay": node}))
+    engine = _RecordingSyncEngine()
+    prompt = [{"class_type": "Overlay", "inputs": {"font": font}}
+              for font in ("Regular", "Bold", "Regular")]
+    result = module.sync_node_files(engine, [*prompt, {"class_type": "Unrelated"}])
+    assert engine.synced_paths == [source]
+    assert [item.relative_path for item in result] == ["models/fonts/Regular.ttc", "models/fonts/Bold.ttc"]
+    with pytest.raises(ValueError, match="destination"):
+        module.sync_node_files(engine, [{"class_type": "Overlay", "inputs": {"font": "../../bad"}}])
