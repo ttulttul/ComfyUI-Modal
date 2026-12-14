@@ -1,5 +1,9 @@
 # Learnings
 
+## 2026-12-14 — Linked model names become available at dispatch
+
+Queue-time scanning already handles literal lists. A linked loader input contains a graph edge until the local producer runs. Resolve filenames from the receiving socket after worker placement and before provider invocation. The synchronized-file manifest preserves list order, shared strings and category-specific subfolders. Host-split items stage on their assigned lane, while a worker that splits a list internally needs the full list up front.
+
 ## 2026-12-08: A restart mid-workflow left a Colab runtime busy forever
 
 - Lease activity (`active_invocations`) is persisted in `colab-leases.json`. Restarting ComfyUI while a Colab prompt ran left its L4 lease at `active_invocations: 1`, 25 minutes past its idle deadline. The reaper never stops a busy runtime and keeps sending keepalives to retained ones, so it would have billed indefinitely.

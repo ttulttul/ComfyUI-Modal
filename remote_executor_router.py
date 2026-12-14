@@ -10,6 +10,7 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Protocol
 
 if __package__:
+    from .boundary_models import model_boundaries, stage_boundary_models
     from .environment_readiness import (
         DEFERRED_READINESS_TOKEN_KEY,
         apply_prepared_environment_to_payload,
@@ -22,6 +23,7 @@ if __package__:
         serialize_node_outputs,
     )
 else:  # pragma: no cover - flat import inside the Modal container.
+    from boundary_models import model_boundaries, stage_boundary_models
     from environment_readiness import (
         DEFERRED_READINESS_TOKEN_KEY,
         apply_prepared_environment_to_payload,
@@ -97,7 +99,7 @@ class RemoteExecutorRouterClient:
                 )
             )
         else:
-            result = client.execute_payload(resolved_payload, kwargs)
+            result = client.execute_payload(stage_boundary_models(resolved_payload, kwargs), kwargs)
         self._record_success(resolved_payload, time.monotonic() - started_at)
         return result
 
@@ -244,8 +246,14 @@ async def _execute_provider_mapped_fan_out(
         """Execute one phase, item, or cleanup payload on the lane's provider client."""
         lane_client = client_for_payload(phase_payload)
         if isinstance(lane_client, ModalRemoteExecutorClient):
+            resolved = await _resolve_deferred_payload_async(phase_payload)
+            staged = resolved
+            if any(model_boundaries(resolved)):
+                staged = await asyncio.to_thread(
+                    stage_boundary_models, resolved, deserialize_node_inputs(phase_inputs)
+                )
             return await invoke_remote_engine_async(
-                dict(phase_payload),
+                dict(staged),
                 phase_inputs,
                 allow_implicit_mapping=False,
             )
@@ -372,6 +380,8 @@ async def _execute_client_payload_async(
 ) -> Sequence[Any]:
     """Execute one payload on a client, adapting synchronous clients to a thread."""
     resolved_payload = await _resolve_deferred_payload_async(payload)
+    if any(model_boundaries(resolved_payload)):
+        resolved_payload = await asyncio.to_thread(stage_boundary_models, resolved_payload, kwargs)
     execute_async = getattr(client, "execute_payload_async", None)
     if callable(execute_async):
         result = execute_async(resolved_payload, kwargs)

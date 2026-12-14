@@ -15,10 +15,12 @@ from dataclasses import dataclass, field
 from typing import Any
 
 if __package__:
+    from .boundary_models import release_model_stores
     from .execution_environments import ExecutionProvider
     from .remote_protocol import SYNCHRONIZED_FILES_PAYLOAD_KEY
     from .synchronized_folders import synchronized_files_payload
 else:  # pragma: no cover - flat import inside the Modal container.
+    from boundary_models import release_model_stores
     from execution_environments import ExecutionProvider
     from remote_protocol import SYNCHRONIZED_FILES_PAYLOAD_KEY
     from synchronized_folders import synchronized_files_payload
@@ -304,6 +306,7 @@ def finish_prompt_readiness(prompt_id: str | None) -> None:
     """Unregister and shut down readiness trackers after one prompt finishes."""
     if not prompt_id:
         return
+    release_model_stores(prompt_id)
     with _READINESS_REGISTRY_LOCK:
         tokens = list(_TOKENS_BY_PROMPT_ID.pop(prompt_id, ()))
         trackers = [
@@ -319,6 +322,7 @@ def cancel_prompt_readiness(prompt_id: str | None) -> None:
     """Cancel and remove all readiness trackers associated with one prompt."""
     if not prompt_id:
         return
+    release_model_stores(prompt_id)
     with _READINESS_REGISTRY_LOCK:
         tokens = list(_TOKENS_BY_PROMPT_ID.pop(prompt_id, ()))
         trackers = [
