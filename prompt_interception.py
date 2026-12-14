@@ -16,6 +16,7 @@ from typing import Any, Callable, Mapping, Sequence
 import uuid
 
 if __package__:
+    from .boundary_models import PromptModelStores
     from .environment_readiness import (
         DEFERRED_READINESS_TOKEN_KEY,
         PreparedEnvironmentState,
@@ -96,6 +97,7 @@ if __package__:
     )
     from .vast_service import VastService
 else:  # pragma: no cover - flat import inside the Modal container.
+    from boundary_models import PromptModelStores
     from modal_map_channels import resolve_modal_map_channels
     from component_planning import (
         _build_component_plans,
@@ -472,6 +474,7 @@ class _PromptRewriteState:
     workflow_r2_cache: Any | None = None
     ssh_hosts: dict[str, Any] = field(default_factory=dict)
     sync_engines: dict[str, ModalAssetSyncEngine] = field(default_factory=dict)
+    model_stores: PromptModelStores = field(default_factory=PromptModelStores)
     synced_component_prompts: dict[str, dict[str, Any]] = field(
         default_factory=dict
     )
@@ -1009,6 +1012,7 @@ def _prepare_rewrite_assets_deferred(
                     synchronized_folders=synchronized_folders,
                     comfyui_root=state.settings.comfyui_root,
                 )
+                state.model_stores.add(preparation.environment_id, engine)
             except R2CacheError as exc:
                 raise ModalPromptValidationError(str(exc)) from exc
             return _prepared_state_from_assets(
@@ -1602,6 +1606,11 @@ def rewrite_prompt_for_modal(
     _resolve_modal_volume_reload(state)
     _rewrite_remote_components(state)
     _finalize_rewritten_prompt(state)
+    if prompt_id := (state.extra_data or {}).get("prompt_id"):
+        if state.readiness is None:
+            for environment_id, engine in state.sync_engines.items():
+                state.model_stores.add(environment_id, engine)
+        state.model_stores.register(str(prompt_id))
     _log_rewrite_completion(state)
     return state.rewritten_prompt, state.summary
 
