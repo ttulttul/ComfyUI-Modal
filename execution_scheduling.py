@@ -61,6 +61,7 @@ if __package__:
     )
     from .remote_configuration_nodes import compile_remote_configuration_set
     from .colab_scheduling import (
+        build_deferred_colab_slot_acquirers,
         configured_colab_service,
         colab_candidate_environment,
         prepare_selected_colab_capacity,
@@ -142,6 +143,7 @@ else:  # pragma: no cover - flat import inside the Modal container.
     )
     from remote_configuration_nodes import compile_remote_configuration_set
     from colab_scheduling import (
+        build_deferred_colab_slot_acquirers,
         configured_colab_service,
         colab_candidate_environment,
         prepare_selected_colab_capacity,
@@ -955,7 +957,49 @@ def _plan_configured_component_execution(
         assignment.provider is ExecutionProvider.COLAB
         for assignment in all_planned_assignments
     )
-    if has_vast and has_colab:
+    deferred_environment_acquirers: dict[str, Any] = {}
+    deferred_colab_slot_env_ids: dict[tuple[str, int], str] = {}
+    defer_colab_capacity = has_colab and (
+        len(
+            {
+                (assignment.provider, assignment.configuration_id, assignment.capacity_slot_index)
+                for assignment in all_planned_assignments
+            }
+        )
+        > 1
+    )
+    if defer_colab_capacity:
+        vast_leases = _prepare_selected_vast_capacity(
+            assignments=assignments,
+            configuration_set=configuration_set,
+            requirements_by_component=requirements_by_component,
+            vast_quotes=vast_quotes,
+            vast_service=vast_service,
+            status_callback=status_callback,
+            environment_status_callback=environment_status_callback,
+            mapped_component_ids=effective_mapped_ids,
+            mapped_item_counts=mapped_item_counts,
+            mapped_lane_environment_ids=mapped_lane_environment_ids,
+            planned_lane_assignments=planned_lane_assignments,
+            acquired_leases_by_slot=vast_leases_by_slot,
+        )
+        colab_leases = {}
+        deferred_colab_acquirers, deferred_colab_slot_env_ids = (
+            build_deferred_colab_slot_acquirers(
+                assignments=assignments,
+                configuration_set=configuration_set,
+                colab_service=colab_service,
+                status_callback=status_callback,
+                environment_status_callback=environment_status_callback,
+                cancellation_check=cancellation_check,
+                mapped_component_ids=effective_mapped_ids,
+                mapped_item_counts=mapped_item_counts,
+                mapped_lane_environment_ids=mapped_lane_environment_ids,
+                planned_lane_assignments=planned_lane_assignments,
+            )
+        )
+        deferred_environment_acquirers.update(deferred_colab_acquirers)
+    elif has_vast and has_colab:
         vast_lane_map: dict[str, tuple[str, ...]] = {}
         colab_lane_map: dict[str, tuple[str, ...]] = {}
         with ThreadPoolExecutor(
@@ -1029,6 +1073,7 @@ def _plan_configured_component_execution(
         mapped_lane_environment_ids=mapped_lane_environment_ids,
         vast_leases_by_slot=vast_leases_by_slot,
         colab_leases_by_slot=colab_leases_by_slot,
+        deferred_colab_slot_env_ids=deferred_colab_slot_env_ids,
     )
     if plan_callback is not None and (vast_leases or colab_leases):
         plan_callback(
@@ -1055,6 +1100,7 @@ def _plan_configured_component_execution(
         colab_leases_by_environment=colab_leases,
         mapped_lane_environment_ids_by_component=mapped_lane_environment_ids,
         mapped_lane_assignments_by_component=mapped_lane_assignments,
+        deferred_environment_acquirers=deferred_environment_acquirers,
         resolved_llm_profiles=dict(resolved_llm_profiles or {}),
     )
 
@@ -1157,8 +1203,10 @@ def _resolve_mapped_lane_assignments(
     mapped_lane_environment_ids: dict[str, tuple[str, ...]],
     vast_leases_by_slot: Mapping[tuple[str, int], Any],
     colab_leases_by_slot: Mapping[tuple[str, int], Any],
+    deferred_colab_slot_env_ids: Mapping[tuple[str, int], str] = (),  # type: ignore[assignment]
 ) -> dict[str, tuple[ExecutionAssignment, ...]]:
     """Bind acquired Vast/Colab leases into multi-configuration lane assignments."""
+    deferred_map = dict(deferred_colab_slot_env_ids) if deferred_colab_slot_env_ids else {}
     resolved: dict[str, tuple[ExecutionAssignment, ...]] = {}
     for component_id, planned_lanes in planned_lane_assignments.items():
         concrete_lanes: list[ExecutionAssignment] = []
@@ -1171,10 +1219,13 @@ def _resolve_mapped_lane_assignments(
                     continue
                 concrete_lanes.append(replace(lane, environment_id=lease.environment_id))
             elif lane.provider is ExecutionProvider.COLAB and lane.configuration_id:
-                lease = colab_leases_by_slot.get(
-                    (lane.configuration_id, lane.capacity_slot_index)
-                )
-                if lease is None:
+                slot_key = (lane.configuration_id, lane.capacity_slot_index)
+                lease = colab_leases_by_slot.get(slot_key)
+                if lease is not None:
+                    concrete_lanes.append(replace(lane, environment_id=lease.environment_id))
+                elif slot_key in deferred_map:
+                    concrete_lanes.append(replace(lane, environment_id=deferred_map[slot_key]))
+                else:
                     logger.warning(
                         "Dropping unallocated Colab lane configuration=%s slot=%d "
                         "for mapped component=%s.",
@@ -1183,7 +1234,6 @@ def _resolve_mapped_lane_assignments(
                         component_id,
                     )
                     continue
-                concrete_lanes.append(replace(lane, environment_id=lease.environment_id))
             else:
                 concrete_lanes.append(lane)
         if len(concrete_lanes) > 1:
@@ -1213,6 +1263,13 @@ def _probe_configured_ssh_hosts(
     ]
     if not ssh_configurations:
         return {}
+    from .remote_fixtures import fixture_ssh_host_for_configuration, use_remote_fixtures
+
+    if use_remote_fixtures():
+        return {
+            configuration.configuration_id: fixture_ssh_host_for_configuration(configuration)
+            for configuration in ssh_configurations
+        }
     with ThreadPoolExecutor(max_workers=min(8, len(ssh_configurations))) as executor:
         probed_hosts = {
             configuration.configuration_id: future.result()

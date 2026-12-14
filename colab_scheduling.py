@@ -52,6 +52,10 @@ def configured_colab_service(
         for configuration in configuration_set.capacity_configurations
     ):
         return None, None
+    from .remote_fixtures import FixtureColabService, use_remote_fixtures
+
+    if use_remote_fixtures():
+        return FixtureColabService(), None  # type: ignore[return-value]
     try:
         return (
             ColabService.from_environment(
@@ -100,6 +104,106 @@ def colab_candidate_environment(
         configuration_id=configuration.configuration_id,
         display_name=configuration.display_name,
     )
+
+
+def planned_colab_slot_environment_id(
+    configuration_id: str,
+    slot_index: int,
+) -> str:
+    """Return a deterministic placeholder environment ID for a deferred Colab slot."""
+    return f"colab:{configuration_id}:slot-{slot_index}"
+
+
+def build_deferred_colab_slot_acquirers(
+    *,
+    assignments: dict[str, ExecutionAssignment],
+    configuration_set: RemoteConfigurationSet,
+    colab_service: ColabService | None,
+    status_callback: SetupStatusCallback | None = None,
+    environment_status_callback: EnvironmentSetupStatusCallback | None = None,
+    cancellation_check: Callable[[], bool] | None = None,
+    mapped_component_ids: set[str] | frozenset[str] = frozenset(),
+    mapped_item_counts: Mapping[str, int] | None = None,
+    mapped_lane_environment_ids: dict[str, tuple[str, ...]] | None = None,
+    planned_lane_assignments: Mapping[str, list[ExecutionAssignment]] | None = None,
+) -> tuple[dict[str, Callable[[], ColabLeaseRecord]], dict[tuple[str, int], str]]:
+    """Build deferred per-slot Colab acquirers without blocking at queue time."""
+    configurations_by_id = {
+        configuration.configuration_id: configuration
+        for configuration in configuration_set.configurations
+        if isinstance(configuration, ColabRemoteConfiguration)
+    }
+    selected_slots, component_slots = _selected_colab_slots(
+        assignments,
+        configurations_by_id=configurations_by_id,
+        mapped_component_ids=mapped_component_ids,
+        mapped_item_counts=mapped_item_counts,
+        planned_lane_assignments=planned_lane_assignments,
+    )
+    if not selected_slots:
+        return {}, {}
+    if colab_service is None:
+        raise ModalPromptValidationError(
+            "Google Colab capacity was selected without an initialized Colab service."
+        )
+
+    ordered_slots = sorted(selected_slots.items())
+    total_slots = len(ordered_slots)
+    acquirers: dict[str, Callable[[], ColabLeaseRecord]] = {}
+    slot_env_ids: dict[tuple[str, int], str] = {}
+
+    for slot_number, (slot_key, _component_ids) in enumerate(ordered_slots, start=1):
+        configuration_id, slot_index = slot_key
+        configuration = configurations_by_id[configuration_id]
+        planned_env_id = planned_colab_slot_environment_id(configuration_id, slot_index)
+        slot_env_ids[slot_key] = planned_env_id
+
+        def _make_acquirer(
+            *,
+            cfg: ColabRemoteConfiguration = configuration,
+            s_idx: int = slot_index,
+            s_num: int = slot_number,
+            p_env_id: str = planned_env_id,
+        ) -> Callable[[], ColabLeaseRecord]:
+            def _acquire() -> ColabLeaseRecord:
+                reporter = _SlotStatusReporter(
+                    environment_id=p_env_id,
+                    current=s_num - 1,
+                    total=total_slots,
+                    status_callback=status_callback,
+                    environment_status_callback=environment_status_callback,
+                )
+                lease = _acquire_slot(
+                    colab_service,
+                    cfg,
+                    s_idx,
+                    reporter,
+                    cancellation_check,
+                )
+                reporter.environment_id = lease.environment_id
+                reporter.current = s_num
+                reporter("Colab worker ready; preparing remote assets next")
+                return lease
+
+            return _acquire
+
+        acquirers[planned_env_id] = _make_acquirer()
+
+    for component_id, slots in component_slots.items():
+        if assignments[component_id].provider is not ExecutionProvider.COLAB:
+            continue
+        primary_slot = slots[0]
+        assignments[component_id] = replace(
+            assignments[component_id],
+            environment_id=slot_env_ids[primary_slot],
+            capacity_slot_index=primary_slot[1],
+        )
+        if mapped_lane_environment_ids is not None and len(slots) > 1:
+            mapped_lane_environment_ids[component_id] = tuple(
+                slot_env_ids[slot_key] for slot_key in slots
+            )
+
+    return acquirers, slot_env_ids
 
 
 def prepare_selected_colab_capacity(

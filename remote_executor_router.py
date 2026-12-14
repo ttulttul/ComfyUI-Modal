@@ -72,6 +72,12 @@ class ModalRemoteExecutorClient:
         return deserialize_node_outputs(response)
 
 
+def _has_multiple_mapped_lanes(payload: Mapping[str, Any]) -> bool:
+    """Return whether one payload fans out across multiple mapped lane placements."""
+    raw = payload.get("mapped_lane_placements")
+    return isinstance(raw, list) and len(raw) > 1
+
+
 class RemoteExecutorRouterClient:
     """Route one proxy payload to its selected execution provider."""
 
@@ -81,7 +87,11 @@ class RemoteExecutorRouterClient:
         kwargs: Mapping[str, Any],
     ) -> Sequence[Any]:
         """Execute one payload through Modal or an assigned SSH Docker host."""
-        resolved_payload = _resolve_deferred_payload(payload)
+        resolved_payload = (
+            payload
+            if _has_multiple_mapped_lanes(payload)
+            else _resolve_deferred_payload(payload)
+        )
         client = self._client_for_payload(resolved_payload)
         started_at = time.monotonic()
         if _requires_provider_mapped_fan_out(client, resolved_payload, kwargs):
@@ -97,6 +107,7 @@ class RemoteExecutorRouterClient:
                 )
             )
         else:
+            resolved_payload = _resolve_deferred_payload(resolved_payload)
             result = client.execute_payload(resolved_payload, kwargs)
         self._record_success(resolved_payload, time.monotonic() - started_at)
         return result
@@ -107,7 +118,11 @@ class RemoteExecutorRouterClient:
         kwargs: Mapping[str, Any],
     ) -> Sequence[Any]:
         """Execute one payload asynchronously through its selected provider."""
-        resolved_payload = await _resolve_deferred_payload_async(payload)
+        resolved_payload = (
+            payload
+            if _has_multiple_mapped_lanes(payload)
+            else await _resolve_deferred_payload_async(payload)
+        )
         client = self._client_for_payload(resolved_payload)
         started_at = time.monotonic()
         if _requires_provider_mapped_fan_out(client, resolved_payload, kwargs):
@@ -119,6 +134,7 @@ class RemoteExecutorRouterClient:
                 self._client_for_payload, resolved_payload, kwargs
             )
         else:
+            resolved_payload = await _resolve_deferred_payload_async(resolved_payload)
             result = await _execute_client_payload_async(
                 client, resolved_payload, kwargs
             )
@@ -157,6 +173,10 @@ class RemoteExecutorRouterClient:
 
     def _client_for_payload(self, payload: Mapping[str, Any]) -> RemoteExecutorClient:
         """Instantiate the provider client selected by one planned payload."""
+        from .remote_fixtures import FixtureRemoteExecutorClient, use_remote_fixtures
+
+        if use_remote_fixtures():
+            return FixtureRemoteExecutorClient()
         provider = str(payload.get("execution_provider") or "modal").strip().lower()
         if provider == "modal":
             return ModalRemoteExecutorClient()
@@ -222,7 +242,7 @@ def _requires_provider_mapped_fan_out(
         payload
     ):
         return False
-    if payload.get("payload_kind") != "subgraph":
+    if payload.get("payload_kind") not in {"subgraph", "mapped_subgraph"}:
         return False
     from .remote.modal_app import _split_batch_boundary_inputs
 
@@ -355,14 +375,33 @@ async def _execute_on_every_lane_runtime(
         payload.get("component_id"),
         len(replicas),
     )
-    results = await asyncio.gather(
-        _execute_client_payload_async(client_for_payload(primary), primary, kwargs),
+    all_payloads = [primary, *replicas]
+    raw_results = await asyncio.gather(
         *(
-            _execute_client_payload_async(client_for_payload(replica), replica, kwargs)
-            for replica in replicas
+            _execute_client_payload_async(client_for_payload(lane_payload), lane_payload, kwargs)
+            for lane_payload in all_payloads
         ),
+        return_exceptions=True,
     )
-    return results[0]
+    first_success: Sequence[Any] | None = None
+    first_error: BaseException | None = None
+    for lane_payload, outcome in zip(all_payloads, raw_results, strict=True):
+        if isinstance(outcome, BaseException):
+            if first_error is None:
+                first_error = outcome
+            logger.warning(
+                "Skipping failed lane runtime environment=%s for run-once component=%s: %s",
+                lane_payload.get("execution_environment_id"),
+                payload.get("component_id"),
+                outcome,
+            )
+            continue
+        if first_success is None:
+            first_success = outcome
+    if first_success is not None:
+        return first_success
+    assert first_error is not None
+    raise first_error
 
 
 async def _execute_client_payload_async(

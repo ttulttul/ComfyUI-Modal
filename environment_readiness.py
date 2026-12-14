@@ -203,6 +203,11 @@ class PromptEnvironmentReadiness:
         """Block until one specific environment finishes preparing."""
         future = self._futures.get(environment_id)
         if future is None:
+            for candidate in self._futures.values():
+                if candidate.done() and candidate.exception() is None:
+                    result = candidate.result()
+                    if result.environment_id == environment_id:
+                        return result
             raise KeyError(
                 f"Environment {environment_id!r} is not tracked by readiness token {self.token!r}."
             )
@@ -340,19 +345,17 @@ def clear_prompt_readiness_registry() -> None:
         readiness.cancel()
 
 
-def _serialize_custom_nodes_bundle(bundle: Any) -> Any:
-    """Convert a SyncedAsset bundle to its payload dictionary when needed."""
-    if bundle is None or isinstance(bundle, Mapping):
+def _serialize_custom_nodes_bundle(bundle: Any) -> str | None:
+    """Return the remote path string expected by remote workers for custom_nodes_bundle."""
+    if bundle is None:
+        return None
+    if isinstance(bundle, str):
         return bundle
-    to_payload = getattr(bundle, "to_payload", None)
-    if callable(to_payload):
-        return to_payload()
-    return {
-        "local_path": str(getattr(bundle, "local_path", "")),
-        "remote_path": str(getattr(bundle, "remote_path", "")),
-        "sha256": str(getattr(bundle, "sha256", "")),
-        "uploaded": bool(getattr(bundle, "uploaded", False)),
-    }
+    if isinstance(bundle, Mapping):
+        remote_path = bundle.get("remote_path")
+        return str(remote_path) if remote_path is not None else None
+    remote_path = getattr(bundle, "remote_path", None)
+    return str(remote_path) if remote_path is not None else None
 
 
 def apply_prepared_environment_to_payload(
