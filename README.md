@@ -70,17 +70,17 @@ The back-end layer is pluggable. Each provider implements only host discovery, p
 3. If remote nodes need API keys, create the `comfy` secret collection from your `.env` (see [Modal](#modal)).
 4. Restart ComfyUI. Remote execution is the default; leave `COMFY_MODAL_EXECUTION_MODE` unset or set it to `remote`.
 5. In the workflow, add a **Remote Execution Configurator** and a **Modal Configuration** (choose the GPU and how many containers may run at once), and connect them.
-6. Enable `Run Remotely` on the expensive nodes, or use `Enable on Upstream Nodes`, then queue the workflow as usual.
+6. Turn on the `REMOTE` switch in the title bar of each expensive node, or use `Enable on Upstream Nodes`, then queue the workflow as usual.
 
 The first run deploys the Modal app and boots its containers from scratch. Later cold starts restore from memory snapshots and are much faster; see [Cold Starts And Snapshots](#cold-starts-and-snapshots).
 
-A minimal Modal workflow looks like this. The eight blue-bordered nodes have `Run Remotely` enabled and run as one remote component. **Save Image** stays local, and the **Modal Configuration** feeds the **Remote Execution Configurator**, which shows the plan once you queue:
+A minimal Modal workflow looks like this. The eight blue-bordered nodes have `REMOTE` enabled and run as one remote component. **Save Image** stays local, and the **Modal Configuration** feeds the **Remote Execution Configurator**, which shows the plan once you queue:
 
 ![A minimal text-to-image workflow configured for Modal](docs/images/modal-setup.png)
 
 ## Highlights
 
-- A `Run Remotely` node toggle, workflow-scoped provider capacity, and optional fully automatic node placement
+- A `REMOTE` node toggle, workflow-scoped provider capacity, and optional fully automatic node placement
 - Three interchangeable back-ends — Modal, self-hosted SSH hosts, and Vast.ai — behind one shared planner and transport layer
 - Capability- and cost-aware scheduling: the planner checks VRAM/RAM requirements against each candidate and picks the lowest predicted total cost
 - Automatic sync of referenced model files and, optionally, your `custom_nodes/` packages
@@ -143,7 +143,7 @@ Capacity limits are concurrency ceilings, not eager provisioning requests. Modal
 
 The planner compiles configuration inputs before ordinary ComfyUI node execution, resolves the complete component DAG, and assigns every component before it performs a billable Vast acquisition. Hard provider, VRAM, RAM, and architecture constraints are applied before cost ranking. The `REMOTE_CONFIGURATION_SET` output is also available to local graph consumers for inspection.
 
-**Automatically place eligible nodes** remains an independent workflow option. Leave it off to mark component boundaries with `Run Remotely`, or enable it from the **Remote Execution** menu to let the planner select eligible nodes.
+**Automatically place eligible nodes** remains an independent workflow option. Leave it off to mark component boundaries with `REMOTE`, or enable it from the **Remote Execution** menu to let the planner select eligible nodes.
 
 Workflows saved before the configurator was introduced continue to use their saved provider policy, workflow Modal GPU, disconnected Vast lease nodes, and installation-wide SSH registry. When a configurator is present, those legacy capacity sources are not added to the new plan.
 
@@ -335,15 +335,17 @@ Completed components record execution timings per environment and workload signa
 
 Build the workflow normally — Modal-Sync does not replace standard nodes; it adds remote execution controls to the existing graph. Good remote candidates consume large model files, perform expensive tensor work, and exchange values that can cross the local/remote boundary.
 
-1. Enable `Run Remotely` on each node that should belong to the remote region.
+1. Enable `REMOTE` on each node that should belong to the remote region.
 2. Confirm the node shows the blue remote-execution border.
 3. Queue the workflow using ComfyUI's normal queue action.
 
-The toggle stores `properties.is_modal_remote = true` in workflow metadata; the graph itself is only rewritten when the prompt is queued.
+The teal switch sits at the right of the title bar. On narrow nodes the label disappears. Adding inputs leaves the switch in place. Workflows saved with the old `Run Remotely` or `Run on Modal` widget keep their setting.
 
-Turning on a subgraph node's own `Run Remotely` toggle immediately turns it on for every eligible node inside that subgraph, including nested subgraphs. Afterwards you can turn individual inner nodes back off. Turning the subgraph's toggle off leaves the inner toggles as they are.
+The switch stores `properties.is_modal_remote = true` in workflow metadata; the graph itself is only rewritten when the prompt is queued.
 
-Preview-only nodes always run locally and have no `Run Remotely` toggle: `Remote Progressive Preview`, `Preview Image`, `Preview Mask`, `Preview Audio`, `Preview as Text`, and the 3D, splat and point-cloud previews. They stay local even inside a remote-toggled subgraph, and a stale `is_modal_remote` flag saved on one of them is ignored. The scalar primitive constants (`Primitive String`, `Primitive String (Multiline)`, `Int`, `Float` and `Boolean`) follow the same rule: they take no linked inputs, so their values simply cross into the remote component instead of each occupying a container.
+Turning on a subgraph node's own `REMOTE` toggle immediately turns it on for every eligible node inside that subgraph, including nested subgraphs. Afterwards you can turn individual inner nodes back off. Turning the subgraph's toggle off leaves the inner toggles as they are.
+
+Preview-only nodes always run locally and have no `REMOTE` toggle: `Remote Progressive Preview`, `Preview Image`, `Preview Mask`, `Preview Audio`, `Preview as Text`, and the 3D, splat and point-cloud previews. They stay local even inside a remote-toggled subgraph, and a stale `is_modal_remote` flag saved on one of them is ignored. The scalar primitive constants (`Primitive String`, `Primitive String (Multiline)`, `Int`, `Float` and `Boolean`) follow the same rule: they take no linked inputs, so their values simply cross into the remote component instead of each occupying a container.
 
 The node context menu includes a `Modal` submenu for bulk operations: a `GPU` submenu for the workflow's Modal GPU target, `Enable on Upstream Nodes` (which asks the backend which upstream nodes must join the remote region to keep the boundary transportable), and `Enable`/`Disable All Nodes`.
 
@@ -491,7 +493,7 @@ From left to right:
 1. **Variation lists (local).** Four `Int` seeds and three `Text (Multiline)` prompts each go into a `Create List` node.
 2. **Every combination (local).** A second `Create List` repeats the seed list 3 times and the prompt list 4 times, as described [above](#running-every-combination). Both lists now have 12 items.
 3. **Channel and markers (local).** Each list passes through its own `Modal Map Input`. Both markers take their `channel` input from one `Modal Input Channel` named `variations`, so item *i* gets seed *i* and prompt *i* of the 12-item lists. The seed marker feeds the `seed` input of both samplers and the prompt marker feeds the positive `CLIP Text Encode`, so both stages of an item use the same seed and prompt.
-4. **Remote region.** The loaders, both text encoders, the empty latent, both samplers, the latent upscale and both `VAE Decode` nodes have **Run Remotely** enabled. Stage 1 samples at 768 × 768. Its latent is upscaled 1.5× and refined by stage 2 at 0.45 denoise. The loaders and the negative prompt are shared by all 12 items.
+4. **Remote region.** The loaders, both text encoders, the empty latent, both samplers, the latent upscale and both `VAE Decode` nodes have **REMOTE** enabled. Stage 1 samples at 768 × 768. Its latent is upscaled 1.5× and refined by stage 2 at 0.45 denoise. The loaders and the negative prompt are shared by all 12 items.
 5. **Progressive previews (local).** One `Remote Progressive Preview` reads the stage 1 decode and another reads the stage 2 decode. Each shows 12 empty slots when the run starts and fills a slot as soon as that item's image is ready.
 6. **Capacity.** The `Modal Configuration` allows 4 containers, so up to 4 items run at once.
 
@@ -586,7 +588,7 @@ Authentication is resolved in this order:
 
 Automatically created tokens go directly to the OS vault (Keychain on macOS, the native `keyring` backend elsewhere) and are never written into the workflow, settings, or logs. In RBAC-enabled workspaces, vault-backed tokens are authorized for the node's `environment` setting (default `main`) before use. A headless installation without a secure keyring must supply both environment variables instead.
 
-For credential safety, the node accepts only HTTPS `modal.direct` origins, refuses redirects, and has no `Run Remotely` toggle of its own.
+For credential safety, the node accepts only HTTPS `modal.direct` origins, refuses redirects, and has no `REMOTE` toggle of its own.
 
 ## Asset And Custom Node Sync
 

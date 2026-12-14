@@ -1,5 +1,9 @@
 # Learnings
 
+## 2026-12-14 — Keep remote execution out of the widget list
+
+Nodes with dynamic inputs can append widgets after an extension has decorated the node. LiteGraph title buttons reserve space when truncating the title and handle pointer events independently of widget order. Nodes 2.0 renders a separate DOM header. Both controls read `properties.is_modal_remote`. Restore legacy named booleans during configuration without replaying subgraph enablement over individual child settings.
+
 ## 2026-12-14 — Linked model names become available at dispatch
 
 Queue-time scanning already handles literal lists. A linked loader input contains a graph edge until the local producer runs. Resolve filenames from the receiving socket after worker placement and before provider invocation. The synchronized-file manifest preserves list order, shared strings and category-specific subfolders. Host-split items stage on their assigned lane, while a worker that splits a list internally needs the full list up front.

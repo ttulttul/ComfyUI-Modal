@@ -3296,19 +3296,20 @@ function effectiveRemoteNodeIds(prompt, workflow) {
   return extractRemoteNodeIds(workflow);
 }
 
+/** Read either historical widget name without mistaking an absent switch for false. */
+function legacyRemoteFlag(node) {
+  const named = node?.widgets_values_named;
+  const value = named?.[REMOTE_WIDGET_NAME] ?? named?.[LEGACY_REMOTE_WIDGET_NAME];
+  return typeof value === "boolean" ? value : undefined;
+}
+
 /**
  * Return the user-visible Modal toggle value from a serialized workflow node.
  * @param {object | undefined} node
  * @returns {boolean}
  */
 function serializedRemoteFlag(node) {
-  const namedWidgetValue =
-    node?.widgets_values_named?.[REMOTE_WIDGET_NAME]
-    ?? node?.widgets_values_named?.[LEGACY_REMOTE_WIDGET_NAME];
-  if (typeof namedWidgetValue === "boolean") {
-    return namedWidgetValue;
-  }
-  return Boolean(node?.properties?.[REMOTE_PROPERTY]);
+  return legacyRemoteFlag(node) ?? isRemoteNode(node);
 }
 
 /** Return whether the live workflow uses connected configuration capacity. */
@@ -5734,9 +5735,6 @@ function applyRemoteFlag(node, value) {
   node.properties ||= {};
   const enabled = Boolean(value) && !isLocalOnlyNode(node);
   node.properties[REMOTE_PROPERTY] = enabled;
-  if (node.__modalToggleWidget) {
-    node.__modalToggleWidget.value = enabled;
-  }
   return enabled;
 }
 
@@ -5756,25 +5754,6 @@ function enableRemoteOnSubgraphDescendants(subgraph, visitedGraphs = new Set()) 
     }
     enableRemoteOnSubgraphDescendants(childNode?.subgraph, visitedGraphs);
   }
-}
-
-/**
- * Reconcile a restored node property with the toggle value displayed to the user.
- * @param {LGraphNode} node
- */
-function synchronizeRemoteFlagFromWidget(node) {
-  if (!isEligibleNode(node) || !node.__modalToggleWidget) {
-    return;
-  }
-  const enabled = Boolean(node.__modalToggleWidget.value);
-  node.properties ||= {};
-  if (node.properties[REMOTE_PROPERTY] === enabled) {
-    return;
-  }
-  node.properties[REMOTE_PROPERTY] = enabled;
-  rebuildRemoteDescendantIndex();
-  clearSandwichedLocalNodeWarnings();
-  refreshNodeDecorations();
 }
 
 /**
@@ -6258,6 +6237,7 @@ function syncVueNodeDecorations() {
   const nodesById = visibleGraphNodesById();
   for (const nodeElement of document.querySelectorAll(".lg-node[data-node-id]")) {
     const node = nodesById.get(String(nodeElement.dataset.nodeId ?? ""));
+    syncVueRemoteSwitch(nodeElement, node);
     if (node) {
       updateVueNodeDecoration(nodeElement, node);
     } else {
@@ -6305,7 +6285,7 @@ function installVueNodeDecorationObserver() {
       Array.from(record.addedNodes).some(
         (addedNode) =>
           addedNode.nodeType === 1 &&
-          (addedNode.matches?.(".lg-node[data-node-id]") ||
+          (addedNode.matches?.(".lg-node[data-node-id], .lg-node-header") ||
             addedNode.querySelector?.(".lg-node[data-node-id]")),
       ),
     );
@@ -6827,38 +6807,110 @@ function installNodeDecorationHooks(node) {
   node.__modalDecorationInjected = true;
 }
 
-/**
- * Inject the Modal decoration hooks and, where eligible, the remote toggle widget.
- * @param {LGraphNode} node
- */
+/** Toggle from either title renderer, including the graph's undo boundary. */
+function toggleRemoteFromTitle(node) {
+  node.graph?.beforeChange?.(node);
+  setRemoteFlag(node, !isRemoteNode(node));
+  node.graph?.afterChange?.(node);
+}
+
+/** Draw a switch in the space reserved by LiteGraph's title layout. */
+function drawRemoteSwitch(ctx, x, centerY, width, enabled) {
+  const left = x + width - 33;
+  ctx.save();
+  if (width > 40) {
+    ctx.font = "500 11px sans-serif";
+    ctx.textAlign = "right";
+    ctx.textBaseline = "middle";
+    ctx.fillStyle = enabled ? "#90e5d7" : "#c3c7c7";
+    ctx.fillText("REMOTE", left - 6, centerY + 0.5);
+  }
+  traceRoundedRectPath(ctx, left, centerY - 6.5, 23, 13, 6.5);
+  ctx.fillStyle = enabled ? "#68cabe" : "#354747";
+  ctx.fill();
+  ctx.strokeStyle = enabled ? "#90e5d7" : "#729391";
+  ctx.lineWidth = 1;
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.arc(left + (enabled ? 16.5 : 6.5), centerY, 4.5, 0, Math.PI * 2);
+  ctx.fillStyle = enabled ? "#173c39" : "#9ac8c4";
+  ctx.fill();
+  ctx.restore();
+}
+
+/** Let LiteGraph handle title truncation, collapsed nodes and pointer routing. */
+function installRemoteTitleButton(node) {
+  const button = node.addTitleButton?.({ name: REMOTE_PROPERTY, text: "REMOTE", height: 22 });
+  if (!button) return;
+  button.getWidth = () => node.size[0] >= 210 ? 90 : 39;
+  let left, top, width;
+  button.draw = (ctx, x, y) => {
+    left = x;
+    top = y;
+    width = button.getWidth();
+    drawRemoteSwitch(ctx, x, y + button.height / 2, width, isRemoteNode(node));
+  };
+  button.isPointInside = (x, y) =>
+    x >= left && x <= left + width && y >= top && y <= top + button.height;
+  const originalClick = node.onTitleButtonClick;
+  node.onTitleButtonClick = function onTitleButtonClick(clicked, canvas) {
+    if (clicked?.name !== REMOTE_PROPERTY) {
+      return originalClick?.apply(this, arguments);
+    }
+    toggleRemoteFromTitle(this);
+  };
+}
+
+/** Share the property with Nodes 2.0 without adding a widget or input slot. */
+function syncVueRemoteSwitch(nodeElement, node) {
+  const row = nodeElement.querySelector(".lg-node-header > div");
+  if (!row) return;
+  let button = row.querySelector(".modal-remote-switch");
+  if (!isEligibleNode(node)) {
+    button?.remove();
+    return;
+  }
+  if (!button) {
+    button = document.createElement("button");
+    button.className = "modal-remote-switch";
+    button.type = "button";
+    button.title = REMOTE_WIDGET_NAME;
+    button.setAttribute("role", "switch");
+    button.setAttribute("aria-label", REMOTE_WIDGET_NAME);
+    button.textContent = "REMOTE";
+    for (const type of ["pointerdown", "mousedown", "dblclick", "keydown"]) {
+      button.addEventListener(type, (event) => event.stopPropagation());
+    }
+    row.appendChild(button);
+  }
+  button.onclick = (event) => {
+    event.stopPropagation();
+    toggleRemoteFromTitle(node);
+  };
+  const checked = String(isRemoteNode(node));
+  if (button.getAttribute("aria-checked") !== checked) {
+    button.setAttribute("aria-checked", checked);
+  }
+}
+
+/** Install decorations and migrate the old named widget when loading workflows. */
 function decorateNode(node) {
   installNodeDecorationHooks(node);
   if (isLocalOnlyNode(node) && node.properties?.[REMOTE_PROPERTY]) {
     node.properties[REMOTE_PROPERTY] = false;
   }
-  if (!isEligibleNode(node) || node.__modalToggleInjected) {
-    scheduleRemoteDescendantIndexRebuild();
-    return;
+  if (isEligibleNode(node) && !node.__modalToggleInjected) {
+    applyRemoteFlag(node, isRemoteNode(node));
+    const originalConfigure = node.onConfigure;
+    node.onConfigure = function onConfigure(info) {
+      const result = originalConfigure?.apply(this, arguments);
+      const restored = legacyRemoteFlag(info);
+      if (restored !== undefined) applyRemoteFlag(this, restored);
+      return result;
+    };
+    installRemoteTitleButton(node);
+    node.__modalToggleInjected = true;
   }
-
-  node.properties ||= {};
-  node.properties[REMOTE_PROPERTY] = Boolean(node.properties[REMOTE_PROPERTY]);
-
-  const widget = node.addWidget(
-    "toggle",
-    REMOTE_WIDGET_NAME,
-    node.properties[REMOTE_PROPERTY],
-    (value) => setRemoteFlag(node, value),
-    {
-      on: "Enabled",
-      off: "Disabled",
-      serialize: false,
-    },
-  );
-
-  widget.value = node.properties[REMOTE_PROPERTY];
-  node.__modalToggleInjected = true;
-  node.__modalToggleWidget = widget;
   scheduleRemoteDescendantIndexRebuild();
   queueVueNodeDecorationSync();
 }
@@ -7764,6 +7816,36 @@ function installGlobalStatusStyles() {
   const style = document.createElement("style");
   style.id = "comfy-modal-status-styles";
   style.textContent = `
+    .lg-node-header { container-type: inline-size; }
+    .modal-remote-switch {
+      display: inline-flex;
+      flex: none;
+      align-items: center;
+      gap: 6px;
+      padding: 4px;
+      cursor: pointer;
+      background: transparent;
+      border: 0;
+      color: inherit;
+      font: 500 11px sans-serif;
+    }
+    .modal-remote-switch::after {
+      content: "";
+      width: 23px;
+      height: 13px;
+      box-sizing: border-box;
+      border-radius: 8px;
+      border: 1px solid #729391;
+      background: radial-gradient(circle at 6px center, #9ac8c4 4px, transparent 5px) #354747;
+    }
+    .modal-remote-switch[aria-checked="true"]::after {
+      border-color: #90e5d7;
+      background: radial-gradient(circle at 16px center, #173c39 4px, transparent 5px) #68cabe;
+    }
+    .modal-remote-switch:focus-visible { outline: 2px solid #68cabe; }
+    @container (width < 210px) {
+      .modal-remote-switch { font-size: 0; gap: 0; }
+    }
     @keyframes modal-status-pulse {
       0% { transform: scale(0.9); opacity: 0.7; }
       50% { transform: scale(1.08); opacity: 1; }
@@ -8660,13 +8742,8 @@ app.registerExtension({
     mountRemoteExecutionConfiguratorPanel(node);
   },
 
-  async loadedGraphNode(node) {
-    synchronizeRemoteFlagFromWidget(node);
-  },
-
   async afterConfigureGraph() {
     for (const node of allWorkflowNodes()) {
-      synchronizeRemoteFlagFromWidget(node);
       mountRemoteExecutionConfiguratorPanel(node);
     }
     rebuildRemoteDescendantIndex();
